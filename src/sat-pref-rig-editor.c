@@ -36,6 +36,9 @@ static GtkWidget *dialog;       /* dialog window */
 static GtkWidget *name;         /* config name */
 static GtkWidget *host;         /* host */
 static GtkWidget *port;         /* port number */
+static GtkWidget *serialdev;    /* serial device for direct ICOM control */
+static GtkWidget *serialbaud;   /* serial baud rate */
+static GtkWidget *civaddr;      /* ICOM CI-V address */
 static GtkWidget *type;         /* rig type */
 static GtkWidget *ptt;          /* PTT */
 static GtkWidget *vfo;          /* VFO Up/Down selector */
@@ -54,6 +57,9 @@ static void clear_widgets()
     gtk_entry_set_text(GTK_ENTRY(name), "");
     gtk_entry_set_text(GTK_ENTRY(host), "localhost");
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(port), 4532);     /* hamlib default? */
+    gtk_entry_set_text(GTK_ENTRY(serialdev), "");
+    gtk_entry_set_text(GTK_ENTRY(serialbaud), "115200");
+    gtk_entry_set_text(GTK_ENTRY(civaddr), "A2");
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(lo), 0);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(loup), 0);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(defDnFreq), 145.89);
@@ -71,6 +77,8 @@ static void clear_widgets()
 
 static void update_widgets(radio_conf_t * conf)
 {
+    gchar          *buff;
+
     /* configuration name */
     gtk_entry_set_text(GTK_ENTRY(name), conf->name);
 
@@ -83,6 +91,22 @@ static void update_widgets(radio_conf_t * conf)
         gtk_spin_button_set_value(GTK_SPIN_BUTTON(port), conf->port);
     else
         gtk_spin_button_set_value(GTK_SPIN_BUTTON(port), 4532); /* hamlib default? */
+
+    /* serial device for direct ICOM control */
+    gtk_entry_set_text(GTK_ENTRY(serialdev),
+                       (conf->serial_device[0] != '\0') ?
+                       conf->serial_device : "");
+
+    buff = g_strdup_printf("%d",
+                          (conf->serial_baud > 0) ?
+                          conf->serial_baud : 115200);
+    gtk_entry_set_text(GTK_ENTRY(serialbaud), buff);
+    g_free(buff);
+
+    buff = g_strdup_printf("%02X", (conf->civ_addr > 0) ?
+                          conf->civ_addr : 0xA2);
+    gtk_entry_set_text(GTK_ENTRY(civaddr), buff);
+    g_free(buff);
 
     /* radio type */
     gtk_combo_box_set_active(GTK_COMBO_BOX(type), conf->type);
@@ -300,11 +324,52 @@ static GtkWidget *create_editor_widgets(radio_conf_t * conf)
                                   "listening"));
     gtk_grid_attach(GTK_GRID(table), port, 1, 2, 1, 1);
 
+    /* serial device for direct ICOM CI-V control */
+    label = gtk_label_new(_("Serial device"));
+    g_object_set(label, "xalign", 1.0, "yalign", 0.5, NULL);
+    gtk_grid_attach(GTK_GRID(table), label, 0, 3, 1, 1);
+
+    serialdev = gtk_entry_new();
+    gtk_entry_set_max_length(GTK_ENTRY(serialdev), RADIO_SERIAL_DEVICE_MAX - 1);
+    gtk_widget_set_tooltip_text(serialdev,
+                                _("Serial device for direct ICOM CI-V control, "
+                                  "e.g. /dev/ttyUSB0 or /dev/ttyACM0.\n\n"
+                                  "If set, gpredict talks to the radio directly "
+                                  "via CI-V commands instead of using "
+                                  "rigctld/hamlib. Leave empty to use rigctld."));
+    gtk_grid_attach(GTK_GRID(table), serialdev, 1, 3, 3, 1);
+
+    /* serial baud rate */
+    label = gtk_label_new(_("Serial baud"));
+    g_object_set(label, "xalign", 1.0, "yalign", 0.5, NULL);
+    gtk_grid_attach(GTK_GRID(table), label, 0, 4, 1, 1);
+
+    serialbaud = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(serialbaud), "115200");
+    gtk_widget_set_tooltip_text(serialbaud,
+                                _("Baud rate of the serial connection, e.g. "
+                                  "115200 (IC-9700 default) or 9600. It must "
+                                  "match the CI-V USB baud rate configured in "
+                                  "the radio."));
+    gtk_grid_attach(GTK_GRID(table), serialbaud, 1, 4, 1, 1);
+
+    /* ICOM CI-V address */
+    label = gtk_label_new(_("CI-V address"));
+    g_object_set(label, "xalign", 1.0, "yalign", 0.5, NULL);
+    gtk_grid_attach(GTK_GRID(table), label, 0, 5, 1, 1);
+
+    civaddr = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(civaddr), "A2");
+    gtk_widget_set_tooltip_text(civaddr,
+                                _("ICOM CI-V address of the radio in hex, "
+                                  "e.g. A2 for the IC-9700 (the default)."));
+    gtk_grid_attach(GTK_GRID(table), civaddr, 1, 5, 1, 1);
+
     /* radio type */
     label = gtk_label_new(_("Radio type"));
     g_object_set(label, "xalign", 1.0, "yalign", 0.5, NULL);
     //gtk_table_attach_defaults(GTK_TABLE(table), label, 0, 1, 3, 4);
-    gtk_grid_attach(GTK_GRID(table), label, 0, 3, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 0, 6, 1, 1);
 
     type = gtk_combo_box_text_new();
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(type), _("RX only"));
@@ -353,12 +418,12 @@ static GtkWidget *create_editor_widgets(radio_conf_t * conf)
                                     " SPACE key on the keyboard. Gpredict will "
                                     "then update the TX Doppler before actually"
                                     " switching to TX."));
-    gtk_grid_attach(GTK_GRID(table), type, 1, 3, 2, 1);
+    gtk_grid_attach(GTK_GRID(table), type, 1, 6, 2, 1);
 
     /* ptt */
     label = gtk_label_new(_("PTT status"));
     g_object_set(label, "xalign", 1.0, "yalign", 0.5, NULL);
-    gtk_grid_attach(GTK_GRID(table), label, 0, 4, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 0, 7, 1, 1);
 
     ptt = gtk_combo_box_text_new();
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ptt), _("None"));
@@ -375,12 +440,12 @@ static GtkWidget *create_editor_widgets(radio_conf_t * conf)
                                     "This can be used if your radio does not support the read_ptt "
                                     "CAT command and you have a special interface that can "
                                     "read squelch status and send it via CTS."));
-    gtk_grid_attach(GTK_GRID(table), ptt, 1, 4, 2, 1);
+    gtk_grid_attach(GTK_GRID(table), ptt, 1, 7, 2, 1);
 
     /* VFO Up/Down */
     label = gtk_label_new(_("VFO Up/Down"));
     g_object_set(label, "xalign", 1.0, "yalign", 0.5, NULL);
-    gtk_grid_attach(GTK_GRID(table), label, 0, 5, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 0, 8, 1, 1);
 
     vfo = gtk_combo_box_text_new();
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(vfo), _("Not applicable"));
@@ -402,12 +467,12 @@ static GtkWidget *create_editor_widgets(radio_conf_t * conf)
                                    "<b>IC-910H:</b> MAIN\342\206\221 / SUB\342\206\223\n"
                                    "<b>FT-847:</b> SUB\342\206\221 / MAIN\342\206\223\n"
                                    "<b>TS-2000:</b> B\342\206\221 / A\342\206\223"));
-    gtk_grid_attach(GTK_GRID(table), vfo, 1, 5, 2, 1);
+    gtk_grid_attach(GTK_GRID(table), vfo, 1, 8, 2, 1);
 
     /* Downconverter LO frequency */
     label = gtk_label_new(_("LO Down"));
     g_object_set(label, "xalign", 1.0, "yalign", 0.5, NULL);
-    gtk_grid_attach(GTK_GRID(table), label, 0, 6, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 0, 9, 1, 1);
 
     lo = gtk_spin_button_new_with_range(-10000, 10000, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(lo), 0);
@@ -416,16 +481,16 @@ static GtkWidget *create_editor_widgets(radio_conf_t * conf)
                                 _
                                 ("Enter the frequency of the local oscillator "
                                  " of the downconverter, if any."));
-    gtk_grid_attach(GTK_GRID(table), lo, 1, 6, 2, 1);
+    gtk_grid_attach(GTK_GRID(table), lo, 1, 9, 2, 1);
 
     label = gtk_label_new(_("MHz"));
     g_object_set(label, "xalign", 0.0, "yalign", 0.5, NULL);
-    gtk_grid_attach(GTK_GRID(table), label, 3, 6, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 3, 9, 1, 1);
 
     /* Upconverter LO frequency */
     label = gtk_label_new(_("LO Up"));
     g_object_set(label, "xalign", 1.0, "yalign", 0.5, NULL);
-    gtk_grid_attach(GTK_GRID(table), label, 0, 7, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 0, 10, 1, 1);
 
     loup = gtk_spin_button_new_with_range(-10000, 10000, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(loup), 0);
@@ -434,66 +499,66 @@ static GtkWidget *create_editor_widgets(radio_conf_t * conf)
                                 _
                                 ("Enter the frequency of the local oscillator "
                                  "of the upconverter, if any."));
-    gtk_grid_attach(GTK_GRID(table), loup, 1, 7, 2, 1);
+    gtk_grid_attach(GTK_GRID(table), loup, 1, 10, 2, 1);
 
     label = gtk_label_new(_("MHz"));
     g_object_set(label, "xalign", 0.0, "yalign", 0.5, NULL);
-    gtk_grid_attach(GTK_GRID(table), label, 3, 7, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 3, 10, 1, 1);
 
     /* Default downlink frequency */
     label = gtk_label_new(_("Default downlink"));
     g_object_set(label, "xalign", 1.0, "yalign", 0.5, NULL);
-    gtk_grid_attach(GTK_GRID(table), label, 0, 8, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 0, 11, 1, 1);
 
     defDnFreq = gtk_spin_button_new_with_range(0, 10000, 0.001);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(defDnFreq), 0);
     gtk_spin_button_set_digits(GTK_SPIN_BUTTON(defDnFreq), 3);
     gtk_widget_set_tooltip_text(defDnFreq,
                                 _("Enter the default downlink frequency"));
-    gtk_grid_attach(GTK_GRID(table), defDnFreq, 1, 8, 2, 1);
+    gtk_grid_attach(GTK_GRID(table), defDnFreq, 1, 11, 2, 1);
 
     label = gtk_label_new(_("MHz"));
     g_object_set(label, "xalign", 0.0, "yalign", 0.5, NULL);
-    gtk_grid_attach(GTK_GRID(table), label, 3, 8, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 3, 11, 1, 1);
 
     /* Default uplink frequency */
     label = gtk_label_new(_("Default uplink"));
     g_object_set(label, "xalign", 1.0, "yalign", 0.5, NULL);
-    gtk_grid_attach(GTK_GRID(table), label, 0, 9, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 0, 12, 1, 1);
 
     defUpFreq = gtk_spin_button_new_with_range(0, 10000, 0.001);
     gtk_spin_button_set_digits(GTK_SPIN_BUTTON(defUpFreq), 3);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(defUpFreq), 123.456);
     gtk_widget_set_tooltip_text(defUpFreq,
                                 _("Enter the default uplink frequency"));
-    gtk_grid_attach(GTK_GRID(table), defUpFreq, 1, 9, 2, 1);
+    gtk_grid_attach(GTK_GRID(table), defUpFreq, 1, 12, 2, 1);
 
     label = gtk_label_new(_("MHz"));
     g_object_set(label, "xalign", 0.0, "yalign", 0.5, NULL);
-    gtk_grid_attach(GTK_GRID(table), label, 3, 9, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 3, 12, 1, 1);
 
     /* AOS / LOS signalling */
     label = gtk_label_new(_("Signalling"));
     g_object_set(label, "xalign", 1.0, "yalign", 0.5, NULL);
-    gtk_grid_attach(GTK_GRID(table), label, 0, 10, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), label, 0, 13, 1, 1);
 
     sigaos = gtk_check_button_new_with_label(_("AOS"));
-    gtk_grid_attach(GTK_GRID(table), sigaos, 1, 10, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), sigaos, 1, 13, 1, 1);
     gtk_widget_set_tooltip_text(sigaos,
                                 _("Enable AOS signalling for this radio."));
 
     siglos = gtk_check_button_new_with_label(_("LOS"));
-    gtk_grid_attach(GTK_GRID(table), siglos, 2, 10, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), siglos, 2, 13, 1, 1);
     gtk_widget_set_tooltip_text(siglos,
                                 _("Enable LOS signalling for this radio."));
 
     sigaoiq = gtk_check_button_new_with_label(_("AOIQ"));
-    gtk_grid_attach(GTK_GRID(table), sigaoiq, 1, 11, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), sigaoiq, 1, 14, 1, 1);
     gtk_widget_set_tooltip_text(sigaoiq,
                                 _("Enable AOIQ signalling (start IQ recording)."));
 
     sigloiq = gtk_check_button_new_with_label(_("LOIQ"));
-    gtk_grid_attach(GTK_GRID(table), sigloiq, 2, 11, 1, 1);
+    gtk_grid_attach(GTK_GRID(table), sigloiq, 2, 14, 1, 1);
     gtk_widget_set_tooltip_text(sigloiq,
                                 _("Enable LOIQ signalling (stop IQ recording)."));
 
@@ -508,6 +573,8 @@ static GtkWidget *create_editor_widgets(radio_conf_t * conf)
 /* Apply changes. Returns TRUE if things are ok, FALSE otherwise */
 static gboolean apply_changes(radio_conf_t * conf)
 {
+    guint64         civ;
+
     /* name */
     if (conf->name)
         g_free(conf->name);
@@ -522,6 +589,20 @@ static gboolean apply_changes(radio_conf_t * conf)
 
     /* port */
     conf->port = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(port));
+
+    /* serial device for direct ICOM control */
+    g_strlcpy(conf->serial_device,
+              gtk_entry_get_text(GTK_ENTRY(serialdev)),
+              sizeof(conf->serial_device));
+
+    conf->serial_baud = atoi(gtk_entry_get_text(GTK_ENTRY(serialbaud)));
+    if (conf->serial_baud <= 0)
+        conf->serial_baud = 115200;
+
+    civ = g_ascii_strtoull(gtk_entry_get_text(GTK_ENTRY(civaddr)), NULL, 16);
+    if (civ == 0 || civ > 0xFF)
+        civ = 0xA2;
+    conf->civ_addr = (gint) civ;
 
     /* lo down freq */
     conf->lo = 1000000.0 * gtk_spin_button_get_value(GTK_SPIN_BUTTON(lo));

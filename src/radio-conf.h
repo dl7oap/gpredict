@@ -56,6 +56,9 @@ typedef enum {
     VFO_SUB
 } vfo_t;
 
+/** Maximum length of a serial device path (including terminator). */
+#define RADIO_SERIAL_DEVICE_MAX  64
+
 /** \brief Radio configuration. */
 typedef struct {
     gchar          *name;       /*!< Configuration file name, without .rig. */
@@ -78,6 +81,14 @@ typedef struct {
     gboolean        signal_loiq;    /*!< Send LOIQ notification to RIG */
 
     gint            vfo_opt;    /*!< Keep track of vfo_opt being enabled in rigctld */
+
+    /* Direct ICOM CI-V control over a serial port. If serial_device is empty
+       the radio is controlled through rigctld (hamlib) as before. */
+    gchar           serial_device[RADIO_SERIAL_DEVICE_MAX];
+                                /*!< Serial device, e.g. /dev/ttyUSB0. Empty
+                                   means: use rigctld over TCP. */
+    gint            serial_baud;/*!< Serial baud rate. */
+    gint            civ_addr;   /*!< ICOM CI-V address of the radio. */
 } radio_conf_t;
 
 

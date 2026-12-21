@@ -57,6 +57,7 @@
 #include "gpredict-utils.h"
 #include "gtk-freq-knob.h"
 #include "gtk-rig-ctrl.h"
+#include "icom-serial.h"
 #include "predict-tools.h"
 #include "radio-conf.h"
 #include "sat-cfg.h"
@@ -1466,11 +1467,371 @@ static void store_sats(gpointer key, gpointer value, gpointer user_data)
         g_slist_insert_sorted(ctrl->sats, sat, (GCompareFunc)sat_name_compare);
 }
 
+/* Return TRUE if the radio is controlled directly via ICOM CI-V over a
+   serial device instead of rigctld/hamlib. */
+static gboolean is_icom_serial(radio_conf_t * conf)
+{
+    return (conf != NULL && conf->serial_device[0] != '\0');
+}
+
+/*
+ * Select the RX (downlink) VFO in duplex mode before a frequency command.
+ *
+ * On ICOM dual-receiver radios in satellite mode the MAIN band is the
+ * downlink (receive) and the SUB band is the uplink (transmit), independent
+ * of the VFO up/down setting.
+ */
+static void icom_select_rx_vfo(radio_conf_t * conf, gint fd)
+{
+    if (conf->type != RIG_TYPE_DUPLEX)
+        return;
+
+    icom_select_vfo(fd, conf->civ_addr, 0xD0);  /* MAIN = downlink */
+}
+
+/* Select the TX (uplink) VFO in duplex mode before a frequency command. */
+static void icom_select_tx_vfo(radio_conf_t * conf, gint fd)
+{
+    if (conf->type != RIG_TYPE_DUPLEX)
+        return;
+
+    icom_select_vfo(fd, conf->civ_addr, 0xD1);  /* SUB = uplink in sat mode */
+}
+
+#define ICOM_FILTER_FIL1 1
+
+/* Map a transponder mode descriptor to a CI-V mode code (or -1 if the mode
+   is not supported). */
+static gint icom_mode_from_trsp(const gchar * mode)
+{
+    gchar  *up;
+    gint    code = -1;
+
+    if (mode == NULL)
+        return -1;
+
+    up = g_ascii_strup(mode, -1);
+
+    if (g_str_has_prefix(up, "FM"))
+        code = 0x05;
+    else if (g_str_has_prefix(up, "USB"))
+        code = 0x01;
+    else if (g_str_has_prefix(up, "LSB"))
+        code = 0x00;
+    else if (g_str_has_prefix(up, "CW"))
+        code = 0x03;
+    else if (g_str_has_prefix(up, "AM"))
+        code = 0x02;
+
+    g_free(up);
+
+    return code;
+}
+
+/*
+ * Make sure the IC-9700 satellite VFOs carry the right bands.
+ *
+ * In satellite mode each VFO is fixed to one band: MAIN is the downlink
+ * (RX) and SUB the uplink (TX). The bands are taken over when the satellite
+ * mode is enabled, so they can end up the wrong way round. If MAIN is
+ * closer to the uplink than to the downlink, exchange MAIN and SUB
+ * (CI-V 07 B0).
+ */
+static void icom_ensure_sat_bands(GtkRigCtrl * ctrl)
+{
+    radio_conf_t   *conf = ctrl->conf;
+    gdouble         down, up, main = 0.0;
+
+    if (conf == NULL || conf->type != RIG_TYPE_DUPLEX || !is_icom_serial(conf))
+        return;
+
+    down = gtk_freq_knob_get_value(GTK_FREQ_KNOB(ctrl->RigFreqDown));
+    up = gtk_freq_knob_get_value(GTK_FREQ_KNOB(ctrl->RigFreqUp));
+
+    /* nothing to decide if the frequencies are unknown or on the same band */
+    if (down <= 0.0 || up <= 0.0 || fabs(down - up) < 1.0e6)
+        return;
+
+    icom_select_vfo(ctrl->sock, conf->civ_addr, 0xD0);  /* MAIN */
+    if (!icom_get_freq(ctrl->sock, conf->civ_addr, &main))
+        return;
+
+    if (fabs(main - up) < fabs(main - down))
+    {
+        sat_log_log(SAT_LOG_LEVEL_INFO,
+                    _("%s: MAIN carries the uplink band, exchanging MAIN/SUB"),
+                    __func__);
+        icom_exchange_main_sub(ctrl->sock, conf->civ_addr);
+
+        /* the exchange swaps the frequencies; invalidate the dial sync */
+        ctrl->lastrxf = 0.0;
+        ctrl->lasttxf = 0.0;
+    }
+
+    /* leave the radio on the RX (MAIN) band */
+    icom_select_vfo(ctrl->sock, conf->civ_addr, 0xD0);
+}
+
+/*
+ * Apply the mode of the current transponder to the radio when direct ICOM
+ * control is used. FM satellites get FM, SSB satellites get the sideband
+ * from the transponder data (uplink is the opposite sideband for inverting
+ * transponders). The filter width is always set to FIL1.
+ *
+ * This is called once when the user engages the controller, not in every
+ * cycle.
+ */
+static void apply_icom_modes(GtkRigCtrl * ctrl)
+{
+    radio_conf_t   *conf = ctrl->conf;
+    gint            downmode, upmode;
+
+    if (conf == NULL || ctrl->trsp == NULL || !is_icom_serial(conf))
+        return;
+
+    downmode = icom_mode_from_trsp(ctrl->trsp->mode);
+    if (downmode < 0)
+    {
+        sat_log_log(SAT_LOG_LEVEL_WARN,
+                    _("%s: No ICOM mode for transponder mode \"%s\""),
+                    __func__, ctrl->trsp->mode);
+        return;
+    }
+
+    upmode = downmode;
+    if (ctrl->trsp->invert)
+    {
+        if (downmode == 0x01)
+            upmode = 0x00;      /* USB downlink => LSB uplink */
+        else if (downmode == 0x00)
+            upmode = 0x01;      /* LSB downlink => USB uplink */
+    }
+
+    sat_log_log(SAT_LOG_LEVEL_INFO,
+                _("%s: Setting ICOM modes: downlink 0x%02X, uplink 0x%02X, "
+                  "filter FIL1"), __func__, downmode, upmode);
+
+    if (ctrl->conf2 != NULL && is_icom_serial(ctrl->conf2))
+    {
+        icom_select_rx_vfo(conf, ctrl->sock);
+        icom_set_mode(ctrl->sock, conf->civ_addr, downmode, ICOM_FILTER_FIL1);
+        icom_select_tx_vfo(ctrl->conf2, ctrl->sock2);
+        icom_set_mode(ctrl->sock2, ctrl->conf2->civ_addr, upmode,
+                      ICOM_FILTER_FIL1);
+        return;
+    }
+
+    switch (conf->type)
+    {
+    case RIG_TYPE_TX:
+        icom_select_tx_vfo(conf, ctrl->sock);
+        icom_set_mode(ctrl->sock, conf->civ_addr, upmode, ICOM_FILTER_FIL1);
+        break;
+
+    case RIG_TYPE_DUPLEX:
+        icom_select_rx_vfo(conf, ctrl->sock);
+        icom_set_mode(ctrl->sock, conf->civ_addr, downmode, ICOM_FILTER_FIL1);
+        icom_select_tx_vfo(conf, ctrl->sock);
+        icom_set_mode(ctrl->sock, conf->civ_addr, upmode, ICOM_FILTER_FIL1);
+        break;
+
+    default:
+        icom_select_rx_vfo(conf, ctrl->sock);
+        icom_set_mode(ctrl->sock, conf->civ_addr, downmode, ICOM_FILTER_FIL1);
+        break;
+    }
+}
+
+/*
+ * Translate a hamlib/rigctld text command into direct CI-V commands and
+ * write the hamlib-style response into buffout.
+ *
+ * This is the direct ICOM path: it replaces the TCP conversation with
+ * rigctld by ICOM CI-V frames on the serial port. Only the commands used
+ * by the rig control code are implemented; everything else is answered
+ * with "RPRT 0" so that the caller keeps working.
+ */
+static gboolean icom_dispatch_command(GtkRigCtrl * ctrl, radio_conf_t * conf,
+                                      gint fd, gchar * buff, gchar * buffout,
+                                      gint sizeout)
+{
+    gchar    **lines;
+    gboolean   ok = TRUE;
+    gchar      reply[64];
+    gint       i;
+
+    g_strlcpy(reply, "RPRT 0\n", sizeof(reply));
+
+    lines = g_strsplit(buff, "\n", -1);
+    for (i = 0; lines[i] != NULL; i++)
+    {
+        gchar  *cmd = g_strstrip(lines[i]);
+        gchar  *arg;
+        gdouble freq = 0.0;
+        gboolean ptt = FALSE;
+
+        if (cmd[0] == '\0')
+            continue;
+
+        if (cmd[0] == 'F' || cmd[0] == 'I')
+        {
+            arg = cmd + 1;
+            while (*arg == ' ')
+                arg++;
+            if (g_str_has_prefix(arg, "currVFO "))
+                arg += 8;
+
+            if (cmd[0] == 'F')
+                icom_select_rx_vfo(conf, fd);
+            else
+                icom_select_tx_vfo(conf, fd);
+
+            freq = g_ascii_strtod(arg, NULL);
+            sat_log_log(SAT_LOG_LEVEL_DEBUG,
+                        _("%s:%s: %c -> %s VFO, %.0f Hz"), __FILE__, __func__,
+                        cmd[0], (cmd[0] == 'F') ? "MAIN/RX" : "SUB/TX", freq);
+            if (icom_set_freq(fd, conf->civ_addr, freq))
+                g_strlcpy(reply, "RPRT 0\n", sizeof(reply));
+            else
+            {
+                g_strlcpy(reply, "RPRT -9\n", sizeof(reply));
+                ok = FALSE;
+            }
+        }
+        else if (cmd[0] == 'f' || cmd[0] == 'i')
+        {
+            if (cmd[0] == 'f')
+                icom_select_rx_vfo(conf, fd);
+            else
+                icom_select_tx_vfo(conf, fd);
+
+            if (icom_get_freq(fd, conf->civ_addr, &freq))
+            {
+                sat_log_log(SAT_LOG_LEVEL_DEBUG,
+                            _("%s:%s: %c <- %s VFO, %.0f Hz"), __FILE__,
+                            __func__, cmd[0],
+                            (cmd[0] == 'f') ? "MAIN/RX" : "SUB/TX", freq);
+                g_snprintf(reply, sizeof(reply), "%.0f\n", freq);
+            }
+            else
+            {
+                g_strlcpy(reply, "RPRT -9\n", sizeof(reply));
+                ok = FALSE;
+            }
+        }
+        else if (cmd[0] == 'T')
+        {
+            ptt = (cmd[strlen(cmd) - 1] == '1');
+            if (icom_set_ptt(fd, conf->civ_addr, ptt))
+                g_strlcpy(reply, "RPRT 0\n", sizeof(reply));
+            else
+            {
+                g_strlcpy(reply, "RPRT -9\n", sizeof(reply));
+                ok = FALSE;
+            }
+        }
+        else if (cmd[0] == 't')
+        {
+            if (icom_get_ptt(fd, conf->civ_addr, &ptt))
+                g_strlcpy(reply, ptt ? "1\n" : "0\n", sizeof(reply));
+            else
+            {
+                g_strlcpy(reply, "RPRT -9\n", sizeof(reply));
+                ok = FALSE;
+            }
+        }
+        else if (cmd[0] == 'S')
+        {
+            /* Split on/off: "S [<rx>] 1 <tx>" or "S [<tx>] 0 <vfo>".
+               For direct ICOM control this maps to satellite mode. The
+               radio swaps the MAIN/SUB contents whenever the satellite
+               mode changes, so only switch it when the state differs. */
+            gchar **tok = g_strsplit(cmd + 1, " ", -1);
+            gint    j;
+
+            for (j = 0; tok[j] != NULL; j++)
+            {
+                if (!g_strcmp0(tok[j], "1") || !g_strcmp0(tok[j], "0"))
+                {
+                    gboolean want = !g_strcmp0(tok[j], "1");
+                    gboolean current = FALSE;
+
+                    if (icom_get_sat_mode(fd, conf->civ_addr, &current))
+                    {
+                        sat_log_log(SAT_LOG_LEVEL_DEBUG,
+                                    _("%s:%s: satellite mode is %d, wanted %d"),
+                                    __FILE__, __func__, current, want);
+                        if (current != want)
+                        {
+                            icom_set_sat_mode(fd, conf->civ_addr, want);
+
+                            /* the radio swaps the MAIN/SUB contents; make sure
+                               the dial feedback does not misinterpret that as
+                               a user tuning action */
+                            ctrl->lastrxf = 0.0;
+                            ctrl->lasttxf = 0.0;
+                        }
+                    }
+                    else
+                    {
+                        icom_set_sat_mode(fd, conf->civ_addr, want);
+                        ctrl->lastrxf = 0.0;
+                        ctrl->lasttxf = 0.0;
+                    }
+                    break;
+                }
+            }
+            g_strfreev(tok);
+            g_strlcpy(reply, "RPRT 0\n", sizeof(reply));
+        }
+        else if (g_str_has_prefix(cmd, "\\chk_vfo"))
+        {
+            /* VFO option of rigctld is not available for direct control */
+            g_strlcpy(reply, "0\n", sizeof(reply));
+        }
+        else if (g_str_has_prefix(cmd, "AOS") || g_str_has_prefix(cmd, "LOS")
+                 || cmd[0] == 'U' || cmd[0] == 'q')
+        {
+            /* Signalling / IQ recording / quit: nothing to do on CI-V */
+            g_strlcpy(reply, "RPRT 0\n", sizeof(reply));
+        }
+        else
+        {
+            sat_log_log(SAT_LOG_LEVEL_DEBUG,
+                        _("%s:%s: Unhandled command for direct ICOM control: "
+                          "\"%s\""), __FILE__, __func__, cmd);
+            g_strlcpy(reply, "RPRT 0\n", sizeof(reply));
+        }
+    }
+    g_strfreev(lines);
+
+    g_strlcpy(buffout, reply, sizeout);
+
+    return ok;
+}
+
 static gboolean _send_rigctld_command(GtkRigCtrl *ctrl, gint sock, gchar *buff,
                                       gchar *buffout, gint sizeout)
 {
+    radio_conf_t *conf = ctrl->conf;
     gint written;
     gint size;
+
+    /* the second socket belongs to the secondary radio configuration */
+    if (ctrl->conf2 != NULL && sock == ctrl->sock2)
+        conf = ctrl->conf2;
+
+    /* Direct ICOM CI-V control over serial: bypass rigctld/hamlib */
+    if (is_icom_serial(conf))
+    {
+        gboolean retval;
+
+        retval = icom_dispatch_command(ctrl, conf, sock, buff, buffout,
+                                       sizeout);
+        ctrl->wrops++;
+
+        return retval;
+    }
 
     size = strlen(buff);
 
@@ -2137,6 +2498,12 @@ static void exec_duplex_cycle(GtkRigCtrl *ctrl)
 {
     exec_rx_cycle(ctrl);
     exec_duplex_tx_cycle(ctrl);
+
+    /* Leave the radio on the downlink (RX) VFO. Especially for SSB
+       transponders this lets the user tune the RX frequency with the
+       band knob on the radio after the cycle. */
+    if (is_icom_serial(ctrl->conf))
+        icom_select_rx_vfo(ctrl->conf, ctrl->sock);
 }
 
 static void exec_dual_rig_cycle(GtkRigCtrl *ctrl)
@@ -2875,6 +3242,22 @@ static gboolean open_rigctld_socket(radio_conf_t *conf, gint *sock)
     struct hostent *h;
     gint status;
 
+    /* Direct ICOM CI-V control over serial: no rigctld involved */
+    if (is_icom_serial(conf))
+    {
+        *sock = icom_serial_open(conf->serial_device, conf->serial_baud);
+        if (*sock < 0)
+        {
+            sat_log_log(SAT_LOG_LEVEL_ERROR,
+                        _("%s: Failed to open serial device %s"),
+                        __func__, conf->serial_device);
+            *sock = 0;
+            return FALSE;
+        }
+
+        return TRUE;
+    }
+
     *sock = socket(PF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (*sock < 0)
     {
@@ -2913,9 +3296,16 @@ static gboolean open_rigctld_socket(radio_conf_t *conf, gint *sock)
     return TRUE;
 }
 
-static gboolean close_rigctld_socket(gint *sock)
+static gboolean close_rigctld_socket(radio_conf_t *conf, gint *sock)
 {
     gint written;
+
+    if (is_icom_serial(conf))
+    {
+        icom_serial_close(*sock);
+        *sock = 0;
+        return TRUE;
+    }
 
     written = send(*sock, "q\x0a", 2, 0);
     if (written != 2)
@@ -2955,9 +3345,9 @@ static void rigctrl_close(GtkRigCtrl *data)
 
     if (ctrl->conf2 != NULL)
     {
-        close_rigctld_socket(&(ctrl->sock2));
+        close_rigctld_socket(ctrl->conf2, &(ctrl->sock2));
     }
-    close_rigctld_socket(&(ctrl->sock));
+    close_rigctld_socket(ctrl->conf, &(ctrl->sock));
 }
 
 static void rigctrl_open(GtkRigCtrl *data)
@@ -2984,10 +3374,17 @@ static void rigctrl_open(GtkRigCtrl *data)
         sat_log_log(SAT_LOG_LEVEL_DEBUG, _("%s:%s: VFO opt2=%d"), __FILE__,
                     __func__, ctrl->conf2->vfo_opt);
 
+        apply_icom_modes(ctrl);
         exec_dual_rig_cycle(ctrl);
     }
     else
     {
+        /* For duplex operation the satellite mode has to be enabled first:
+           the IC-9700 swaps the MAIN/SUB contents when the satellite mode
+           is turned on, so the modes must be applied afterwards. */
+        if (ctrl->conf->type != RIG_TYPE_DUPLEX)
+            apply_icom_modes(ctrl);
+
         switch (ctrl->conf->type)
         {
 
@@ -3007,6 +3404,8 @@ static void rigctrl_open(GtkRigCtrl *data)
             /* set rig into SAT mode (hamlib needs it even if rig already in
              * SAT) */
             setup_split(ctrl);
+            icom_ensure_sat_bands(ctrl);
+            apply_icom_modes(ctrl);
             exec_duplex_cycle(ctrl);
             break;
 

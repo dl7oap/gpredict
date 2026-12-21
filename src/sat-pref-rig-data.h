@@ -44,6 +44,9 @@ typedef enum {
     RIG_LIST_COL_SIGLOS,        /*!< Signal LOS */
     RIG_LIST_COL_SIGAOIQ,       /*!< Signal AOIQ */
     RIG_LIST_COL_SIGLOIQ,       /*!< Signal LOIQ */
+    RIG_LIST_COL_SERIAL_DEV,    /*!< Serial device (direct ICOM control) */
+    RIG_LIST_COL_SERIAL_BAUD,   /*!< Serial baud rate */
+    RIG_LIST_COL_CIV_ADDR,      /*!< ICOM CI-V address */
     RIG_LIST_COL_NUM            /*!< The number of fields in the list. */
 } rig_list_col_t;
 

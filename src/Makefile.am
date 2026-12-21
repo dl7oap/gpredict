@@ -61,6 +61,7 @@ gpredict_SOURCES = \
     gtk-single-sat.c gtk-single-sat.h \
     gtk-sky-glance.c gtk-sky-glance.h \
     gui.c gui.h \
+    icom-serial.c icom-serial.h \
     loc-tree.c loc-tree.h \
     locator.c locator.h \
     main.c \

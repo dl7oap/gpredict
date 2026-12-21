@@ -65,7 +65,10 @@ static GtkTreeModel *create_and_fill_model()
                                    G_TYPE_BOOLEAN,      // AOS signalling
                                    G_TYPE_BOOLEAN,      // LOS signalling
                                    G_TYPE_BOOLEAN,      // AOIQ signalling
-                                   G_TYPE_BOOLEAN       // LOIQ signalling
+                                   G_TYPE_BOOLEAN,      // LOIQ signalling
+                                   G_TYPE_STRING,       // serial device
+                                   G_TYPE_INT,  // serial baud
+                                   G_TYPE_INT   // CI-V address
         );
 
     gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(liststore),
@@ -106,6 +109,11 @@ static GtkTreeModel *create_and_fill_model()
                                        RIG_LIST_COL_SIGLOS, conf.signal_los,
                                        RIG_LIST_COL_SIGAOIQ, conf.signal_aoiq,
                                        RIG_LIST_COL_SIGLOIQ, conf.signal_loiq,
+                                       RIG_LIST_COL_SERIAL_DEV,
+                                       conf.serial_device,
+                                       RIG_LIST_COL_SERIAL_BAUD,
+                                       conf.serial_baud,
+                                       RIG_LIST_COL_CIV_ADDR, conf.civ_addr,
                                        -1);
 
                     sat_log_log(SAT_LOG_LEVEL_DEBUG,
@@ -387,6 +395,7 @@ static void edit_cb(GtkWidget * button, gpointer data)
     GtkTreeModel   *selmod;
     GtkTreeSelection *selection;
     GtkTreeIter     iter;
+    gchar          *serial_dev = NULL;
 
     (void)button;
     (void)data;
@@ -442,7 +451,16 @@ static void edit_cb(GtkWidget * button, gpointer data)
                            RIG_LIST_COL_SIGAOS, &conf.signal_aos,
                            RIG_LIST_COL_SIGLOS, &conf.signal_los, 
                            RIG_LIST_COL_SIGAOIQ, &conf.signal_aoiq,
-                           RIG_LIST_COL_SIGLOIQ, &conf.signal_loiq,-1);
+                           RIG_LIST_COL_SIGLOIQ, &conf.signal_loiq,
+                           RIG_LIST_COL_SERIAL_DEV, &serial_dev,
+                           RIG_LIST_COL_SERIAL_BAUD, &conf.serial_baud,
+                           RIG_LIST_COL_CIV_ADDR, &conf.civ_addr, -1);
+        if (serial_dev != NULL)
+        {
+            g_strlcpy(conf.serial_device, serial_dev,
+                      sizeof(conf.serial_device));
+            g_free(serial_dev);
+        }
     }
     else
     {
@@ -482,7 +500,10 @@ static void edit_cb(GtkWidget * button, gpointer data)
                            RIG_LIST_COL_SIGAOS, conf.signal_aos,
                            RIG_LIST_COL_SIGLOS, conf.signal_los,
                            RIG_LIST_COL_SIGAOIQ, conf.signal_aoiq,
-                           RIG_LIST_COL_SIGLOIQ, conf.signal_loiq, -1);
+                           RIG_LIST_COL_SIGLOIQ, conf.signal_loiq,
+                           RIG_LIST_COL_SERIAL_DEV, conf.serial_device,
+                           RIG_LIST_COL_SERIAL_BAUD, conf.serial_baud,
+                           RIG_LIST_COL_CIV_ADDR, conf.civ_addr, -1);
     }
 
     /* clean up memory */
@@ -787,7 +808,10 @@ static void add_cb(GtkWidget * button, gpointer data)
                            RIG_LIST_COL_SIGAOS, conf.signal_aos,
                            RIG_LIST_COL_SIGLOS, conf.signal_los,
                            RIG_LIST_COL_SIGAOIQ, conf.signal_aoiq,
-                           RIG_LIST_COL_SIGLOIQ, conf.signal_loiq, -1);
+                           RIG_LIST_COL_SIGLOIQ, conf.signal_loiq,
+                           RIG_LIST_COL_SERIAL_DEV, conf.serial_device,
+                           RIG_LIST_COL_SERIAL_BAUD, conf.serial_baud,
+                           RIG_LIST_COL_CIV_ADDR, conf.civ_addr, -1);
 
         g_free(conf.name);
 
@@ -875,6 +899,7 @@ void sat_pref_rig_ok()
     const gchar    *filename;
     GtkTreeIter     iter;       /* new item added to the list store */
     GtkTreeModel   *model;
+    gchar          *serial_dev = NULL;
     guint           i, n;
 
     radio_conf_t    conf = {
@@ -942,7 +967,19 @@ void sat_pref_rig_ok()
                                RIG_LIST_COL_SIGAOS, &conf.signal_aos,
                                RIG_LIST_COL_SIGLOS, &conf.signal_los,
                                RIG_LIST_COL_SIGAOIQ, &conf.signal_aoiq,
-                               RIG_LIST_COL_SIGLOIQ, &conf.signal_loiq, -1);
+                               RIG_LIST_COL_SIGLOIQ, &conf.signal_loiq,
+                               RIG_LIST_COL_SERIAL_DEV, &serial_dev,
+                               RIG_LIST_COL_SERIAL_BAUD, &conf.serial_baud,
+                               RIG_LIST_COL_CIV_ADDR, &conf.civ_addr, -1);
+
+            if (serial_dev != NULL)
+            {
+                g_strlcpy(conf.serial_device, serial_dev,
+                          sizeof(conf.serial_device));
+                g_free(serial_dev);
+                serial_dev = NULL;
+            }
+
             radio_conf_save(&conf);
 
             /* free conf buffer */

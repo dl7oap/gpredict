@@ -50,7 +50,55 @@
 #define KEY_SIG_AOIQ    "SIGNAL_AOIQ"
 #define KEY_SIG_LOIQ    "SIGNAL_LOIQ"
 
+/* Direct ICOM CI-V control over serial (optional keys) */
+#define KEY_SERIAL_DEV  "serialDevice"
+#define KEY_SERIAL_BAUD "serialBaude"
+#define KEY_CIV_ADDR    "IcomTrxCivAdress"
+
 #define DEFAULT_CYCLE_MS    1000
+#define DEFAULT_SERIAL_BAUD 115200
+#define DEFAULT_CIV_ADDR    0xA2    /* IC-9700 default CI-V address */
+
+/*
+ * Parse a CI-V address entered as hex ("A2", "0xA2") or decimal ("162").
+ * Returns DEFAULT_CIV_ADDR if the string is empty or invalid.
+ */
+static gint parse_civ_addr(const gchar * str)
+{
+    const gchar    *p;
+    gchar          *end = NULL;
+    guint64         val;
+    gint            base = 10;
+
+    if (str == NULL)
+        return DEFAULT_CIV_ADDR;
+
+    while (g_ascii_isspace(*str))
+        str++;
+
+    if (*str == '\0')
+        return DEFAULT_CIV_ADDR;
+
+    if (g_str_has_prefix(str, "0x") || g_str_has_prefix(str, "0X"))
+    {
+        base = 16;
+    }
+    else
+    {
+        /* No prefix: if it contains hex letters it is meant as hex. */
+        for (p = str; *p && g_ascii_isxdigit(*p); p++)
+        {
+            if (g_ascii_isalpha(*p))
+                base = 16;
+        }
+    }
+
+    val = g_ascii_strtoull(str, &end, base);
+    if (end == str || val > 0xFF)
+        return DEFAULT_CIV_ADDR;
+
+    return (gint)val;
+}
 
 /**
  * \brief Read radio configuration.
@@ -68,6 +116,7 @@ gboolean radio_conf_read(radio_conf_t * conf)
     GKeyFile       *cfg = NULL;
     gchar          *confdir;
     gchar          *fname;
+    gchar          *tmpstr;
     GError         *error = NULL;
 
 
@@ -283,6 +332,27 @@ gboolean radio_conf_read(radio_conf_t * conf)
     conf->signal_aoiq = g_key_file_get_boolean(cfg, GROUP, KEY_SIG_AOIQ, NULL);
     conf->signal_loiq = g_key_file_get_boolean(cfg, GROUP, KEY_SIG_LOIQ, NULL);
 
+    /* Direct ICOM serial control; all three keys are optional */
+    conf->serial_device[0] = '\0';
+    tmpstr = g_key_file_get_string(cfg, GROUP, KEY_SERIAL_DEV, NULL);
+    if (tmpstr != NULL)
+    {
+        g_strlcpy(conf->serial_device, tmpstr, sizeof(conf->serial_device));
+        g_free(tmpstr);
+    }
+
+    conf->serial_baud = g_key_file_get_integer(cfg, GROUP, KEY_SERIAL_BAUD, NULL);
+    if (conf->serial_baud <= 0)
+        conf->serial_baud = DEFAULT_SERIAL_BAUD;
+
+    conf->civ_addr = DEFAULT_CIV_ADDR;
+    tmpstr = g_key_file_get_string(cfg, GROUP, KEY_CIV_ADDR, NULL);
+    if (tmpstr != NULL)
+    {
+        conf->civ_addr = parse_civ_addr(tmpstr);
+        g_free(tmpstr);
+    }
+
     g_key_file_free(cfg);
     sat_log_log(SAT_LOG_LEVEL_INFO,
                 _("%s: Read radio configuration %s"), __func__, conf->name);
@@ -303,6 +373,7 @@ void radio_conf_save(radio_conf_t * conf)
     GKeyFile       *cfg = NULL;
     gchar          *confdir;
     gchar          *fname;
+    gchar          *tmpstr;
 
     if (conf->name == NULL)
     {
@@ -338,6 +409,18 @@ void radio_conf_save(radio_conf_t * conf)
     g_key_file_set_boolean(cfg, GROUP, KEY_SIG_LOS, conf->signal_los);
     g_key_file_set_boolean(cfg, GROUP, KEY_SIG_AOIQ, conf->signal_aoiq);
     g_key_file_set_boolean(cfg, GROUP, KEY_SIG_LOIQ, conf->signal_loiq);
+
+    /* Direct ICOM serial control */
+    if (conf->serial_device[0] != '\0')
+        g_key_file_set_string(cfg, GROUP, KEY_SERIAL_DEV, conf->serial_device);
+    else
+        g_key_file_remove_key(cfg, GROUP, KEY_SERIAL_DEV, NULL);
+
+    g_key_file_set_integer(cfg, GROUP, KEY_SERIAL_BAUD, conf->serial_baud);
+
+    tmpstr = g_strdup_printf("0x%02X", conf->civ_addr);
+    g_key_file_set_string(cfg, GROUP, KEY_CIV_ADDR, tmpstr);
+    g_free(tmpstr);
 
     confdir = get_hwconf_dir();
     fname = g_strconcat(confdir, G_DIR_SEPARATOR_S, conf->name, ".rig", NULL);
