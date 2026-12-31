@@ -3683,6 +3683,15 @@ static void rigctrl_open(GtkRigCtrl *data)
 
     open_rigctld_socket(ctrl->conf, &(ctrl->sock));
 
+    /* Turn off the radio's repeater DUP function once when engaging direct
+       ICOM control. In particular simplex channels must not show DUP. */
+    if (is_icom_serial(ctrl->conf))
+    {
+        if (!icom_set_duplex(ctrl->sock, ctrl->conf->civ_addr, FALSE))
+            sat_log_log(SAT_LOG_LEVEL_WARN,
+                        _("%s: Failed to turn off DUP"), __func__);
+    }
+
     // check to see if vfo option is enabled
     ctrl->conf->vfo_opt = get_vfo_opt(ctrl, ctrl->sock);
     sat_log_log(SAT_LOG_LEVEL_DEBUG, _("%s:%s: VFO opt=%d"), __FILE__, __func__,
@@ -3692,6 +3701,13 @@ static void rigctrl_open(GtkRigCtrl *data)
     if (ctrl->conf2 != NULL)
     {
         open_rigctld_socket(ctrl->conf2, &(ctrl->sock2));
+        if (is_icom_serial(ctrl->conf2))
+        {
+            if (!icom_set_duplex(ctrl->sock2, ctrl->conf2->civ_addr, FALSE))
+                sat_log_log(SAT_LOG_LEVEL_WARN,
+                            _("%s: Failed to turn off DUP on secondary rig"),
+                            __func__);
+        }
         /* set initial dual mode */
         ctrl->conf2->vfo_opt = get_vfo_opt(ctrl, ctrl->sock2);
         sat_log_log(SAT_LOG_LEVEL_DEBUG, _("%s:%s: VFO opt2=%d"), __FILE__,

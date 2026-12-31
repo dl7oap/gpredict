@@ -82,4 +82,10 @@ gboolean icom_set_sat_mode(gint fd, gint civ_addr, gboolean enable);
  */
 gboolean icom_get_sat_mode(gint fd, gint civ_addr, gboolean * enable);
 
+/*
+ * Set the repeater duplex mode: FALSE = simplex (0F 10),
+ * TRUE = DUP- (0F 11).
+ */
+gboolean icom_set_duplex(gint fd, gint civ_addr, gboolean enable);
+
 #endif /* ICOM_SERIAL_H */

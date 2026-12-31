@@ -129,6 +129,7 @@ Quelladresse `E0` erkannt und ignoriert.
 | `06 <mode> <filter>`| Mode + Filter setzen            | Mode aus Transponderdaten, FIL1    |
 | `07 D0` / `07 D1`   | VFO MAIN / SUB wählen           | Satellitenmodus: MAIN = RX, SUB = TX |
 | `16 5A <00|01>`     | Satellitenmodus aus/ein         | `S … 1 …` / `S … 0 …`               |
+| `0F 10`             | Simplex (DUP aus)               | einmalig beim Engage                |
 | `1C 00 <0|1>`       | PTT aus/ein (bzw. lesen ohne Daten) | `T`/`t`                        |
 
 Die Frequenzübertragung erfolgt als **5-Byte-BCD**, niederwertigstes Byte
@@ -188,7 +189,9 @@ und SUB. Bei Simplex- oder Beacon-Transpondern ohne eigenen Uplink bzw. mit
 Up- und Downlink im selben Band (z. B. ISS APRS auf 145,825 MHz) wird der
 Satellitenmodus deshalb ausgeschaltet (`16 5A 00`) und **nur MAIN**
 gesteuert: kein Band-Tausch, kein SUB-Frequenz- oder Modusbefehl, kein
-Fokuswechsel auf SUB. Der Modus wird auf MAIN gesetzt (AFSK → FM), und die
+Fokuswechsel auf SUB. Zusätzlich wird beim Engage einmalig `0F 10`
+(Simplex, DUP aus) gesendet, damit das Gerät keine Repeater-Duplex-Anzeige
+aktiv hat. Der Modus wird auf MAIN gesetzt (AFSK → FM), und die
 Downlink-Frequenz kann auf jedem Band frei eingestellt werden. Beim Wechsel
 zwischen Simplex und Duplex (auch im laufenden Betrieb) werden Satellitenmodus,
 Modi und Bandzuordnung entsprechend angepasst.

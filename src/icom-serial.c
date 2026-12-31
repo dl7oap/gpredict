@@ -57,6 +57,7 @@
 #define CMD_SELECT_VFO      0x07
 #define CMD_FUNC            0x16    /* function command; sub 0x5A: satellite */
 #define CMD_PTT             0x1C    /* sub command 0x00 */
+#define CMD_DUPLEX          0x0F    /* sub 0x10: simplex, 0x11: DUP- */
 
 #define RESPONSE_TIMEOUT_US 200000  /* 200 ms */
 #define MAX_FRAME_LEN       32
@@ -526,6 +527,21 @@ gboolean icom_set_sat_mode(gint fd, gint civ_addr, gboolean enable)
     payload[2] = enable ? 0x01 : 0x00;
 
     return icom_exchange(fd, civ_addr, payload, sizeof(payload), CMD_FUNC,
+                         NULL, 0, NULL);
+#else
+    (void)fd;
+    (void)civ_addr;
+    (void)enable;
+    return FALSE;
+#endif
+}
+
+gboolean icom_set_duplex(gint fd, gint civ_addr, gboolean enable)
+{
+#ifndef _WIN32
+    guint8 payload[2] = { CMD_DUPLEX, enable ? 0x11 : 0x10 };
+
+    return icom_exchange(fd, civ_addr, payload, sizeof(payload), CMD_DUPLEX,
                          NULL, 0, NULL);
 #else
     (void)fd;
