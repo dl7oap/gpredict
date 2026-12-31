@@ -251,16 +251,22 @@ zurück. 8N1, kein Hardware-Handshake, keine Software-Flusskontrolle.
 
 ## 6. Modus-Umschaltung
 
-Beim Engage wird einmalig (nicht pro Takt) der Transponder-Modus gesetzt:
+Beim Engage und bei Transponderwechsel wird der Transponder-Modus gesetzt
+(nicht in jedem Takt):
 
 | Transponder-`MODE` | CI-V-Mode |
 |--------------------|-----------|
-| `FM`      | `05` (FM) |
+| `FM`, `FMN`, `AFSK`, `DSTAR` | `05` (FM) |
+| `SSTV`, `SSDV`, `FSK`, `GMSK`, `GFSK`, `BPSK`, `QPSK`, `LoRa`, `APT`, … | `05` (FM) – FM-basierte Datenmodulationen |
+| `PSK31`, `QPSK31`, `FT8`, `WSJT` | `01` (USB) – Schwachsignal-Digitalmodes |
 | `USB`     | `01` (USB) |
 | `LSB`     | `00` (LSB) |
 | `CW`      | `03` (CW) |
-| `AM`      | `02` (AM) |
-| sonstige (`BPSK`, `FSK`, …) | keine Änderung, Warnung im Log |
+| `AM`, `DSB` | `02` (AM) |
+| leer, `0`, `UNKNOWN` | keine Änderung, Warnung im Log |
+
+Die Modusnamen stammen unverändert aus der SatNOGS-Modeliste (`modes.json`);
+die `.trsp`-Dateien beschreiben damit die Modulation, nicht den Empfängermodus.
 
 Die Filterbreite wird immer auf **FIL1** gesetzt (Datenbyte `01`).
 

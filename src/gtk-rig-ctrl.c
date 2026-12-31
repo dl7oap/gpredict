@@ -1590,6 +1590,11 @@ static void icom_select_tx_vfo(radio_conf_t * conf, gint fd)
 
 /* Map a transponder mode descriptor to a CI-V mode code (or -1 if the mode
    is not supported). */
+/* Translate a transponder MODE from the SatNOGS data into an IC-9700 CI-V
+   mode byte. Analog modes are mapped directly. Most satellite digital modes
+   (SSTV, AFSK, FSK, GMSK, BPSK, QPSK, LoRa, ...) are transmitted via narrow
+   FM and therefore also map to FM; weak-signal digital modes use USB.
+   Returns -1 for unset / unknown modes so the radio mode stays untouched. */
 static gint icom_mode_from_trsp(const gchar * mode)
 {
     gchar  *up;
@@ -1599,17 +1604,39 @@ static gint icom_mode_from_trsp(const gchar * mode)
         return -1;
 
     up = g_ascii_strup(mode, -1);
+    g_strstrip(up);
 
-    if (g_str_has_prefix(up, "FM") || g_str_has_prefix(up, "AFSK"))
-        code = 0x05;        /* AFSK packet (e.g. ISS APRS) uses FM */
+    if (*up == '\0' || !g_strcmp0(up, "0") ||
+        g_str_has_prefix(up, "UNKNOWN"))
+    {
+        code = -1;
+    }
+    else if (g_str_has_prefix(up, "FM") || g_str_has_prefix(up, "AFSK") ||
+             g_str_has_prefix(up, "DSTAR"))
+    {
+        code = 0x05;        /* FM, packet, SSTV and voice digital */
+    }
     else if (g_str_has_prefix(up, "USB"))
         code = 0x01;
     else if (g_str_has_prefix(up, "LSB"))
         code = 0x00;
     else if (g_str_has_prefix(up, "CW"))
         code = 0x03;
-    else if (g_str_has_prefix(up, "AM"))
+    else if (g_str_has_prefix(up, "AM") || g_str_has_prefix(up, "DSB"))
         code = 0x02;
+    else if (g_str_has_prefix(up, "PSK31") ||
+             g_str_has_prefix(up, "QPSK31") ||
+             g_str_has_prefix(up, "FT8") ||
+             g_str_has_prefix(up, "WSJT"))
+        code = 0x01;        /* weak-signal digital modes use USB */
+    else
+    {
+        /* remaining SatNOGS modes are FM-based data transmissions:
+           SSTV, SSDV, FSK, GMSK, GFSK, BPSK, QPSK, LoRa, APT, ... */
+        code = 0x05;
+        sat_log_log(SAT_LOG_LEVEL_DEBUG,
+                    _("%s: Treating digital mode \"%s\" as FM"), __func__, mode);
+    }
 
     g_free(up);
 
