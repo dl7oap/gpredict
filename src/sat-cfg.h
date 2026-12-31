@@ -157,6 +157,8 @@ typedef enum {
     SAT_CFG_STR_TLE_URLS,       /*!< ; separated list of TLE file URLs (since 1.4) */
     SAT_CFG_STR_TLE_FILE_DIR,   /*!< Local directory from which tle were last updated. */
     SAT_CFG_STR_PRED_SAVE_DIR,  /*!< Last used save directory for pass predictions */
+    SAT_CFG_STR_RIG_DEVICE,     /*!< Last selected primary radio device */
+    SAT_CFG_STR_RIG_DEVICE2,    /*!< Last selected secondary radio device */
     SAT_CFG_STR_NUM             /*!< Number of string parameters */
 } sat_cfg_str_e;
 

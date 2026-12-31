@@ -245,7 +245,9 @@ sat_cfg_str_t   sat_cfg_str[SAT_CFG_STR_NUM] = {
      "https://celestrak.org/NORAD/elements/gp.php?GROUP=visual&FORMAT=tle;"
      "https://celestrak.org/NORAD/elements/gp.php?GROUP=weather&FORMAT=tle"},
     {"TLE", "FILE_DIR", NULL},
-    {"PREDICT", "SAVE_DIR", NULL}
+    {"PREDICT", "SAVE_DIR", NULL},
+    {"GLOBAL", "RIG_DEVICE", NULL},
+    {"GLOBAL", "RIG_DEVICE2", NULL}
 };
 
 /* The configuration data buffer */

@@ -205,7 +205,8 @@ Modi und Bandzuordnung entsprechend angepasst.
 | `src/sat-pref-rig-editor.c` | GUI-Felder + Validierung/Übernahme |
 | `src/sat-pref-rig-data.h` | Drei neue Spalten im Radio-Listenmodell |
 | `src/sat-pref-rig.c` | Serialisierung der Spalten (Anzeigen, Editieren, Add, Speichern) |
-| `src/gtk-rig-ctrl.c` | Serieller statt TCP-Pfad, Kommandoübersetzung, VFO-/Mode-Logik |
+| `src/gtk-rig-ctrl.c` | Serieller statt TCP-Pfad, Kommandoübersetzung, VFO-/Mode-Logik, Merken der Geräteauswahl |
+| `src/sat-cfg.h/.c` | Neue Schlüssel `GLOBAL/RIG_DEVICE` und `GLOBAL/RIG_DEVICE2` in `gpredict.cfg` |
 | `src/icom-serial.c/.h` | Neu: serieller Port und CI-V-Protokoll |
 | `src/Makefile.am` | Neue Quelldateien |
 
@@ -218,8 +219,12 @@ Modi und Bandzuordnung entsprechend angepasst.
 - `_send_rigctld_command()`: erkennt anhand von `sock == ctrl->sock2`, zu
   welcher Konfiguration der Socket gehört, und leitet bei direkter Steuerung
   an `icom_dispatch_command()` weiter.
-- `apply_icom_modes()`: einmalig beim Engage (in `rigctrl_open()`), siehe
-  Abschnitt 6.
+- `create_conf_widgets()`: stellt die zuletzt gewählten Geräte aus
+  `gpredict.cfg` wieder her; Änderungen an „1. Gerät"/„2. Gerät" werden beim
+  Beenden gespeichert. Default-Frequenzen `<= 0` überschreiben die
+  Satelliten-Frequenzknöpfe nicht.
+- `apply_icom_modes()`: beim Engage (in `rigctrl_open()`) und bei
+  Transponderwechsel, siehe Abschnitt 6.
 - `exec_duplex_cycle()`: wählt am Zyklusende MAIN (RX) an.
 - `rigctl_run()` / Timer-Loop bleibt sonst unverändert.
 

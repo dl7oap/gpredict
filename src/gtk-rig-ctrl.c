@@ -844,13 +844,46 @@ static void delay_changed_cb(GtkSpinButton *spin, gpointer data)
         start_timer(ctrl);
 }
 
+/* Select the combo entry matching NAME, if present. */
+static void combo_set_active_by_text(GtkComboBox *combo, const gchar *name)
+{
+    GtkTreeModel *model;
+    GtkTreeIter iter;
+    gboolean valid;
+    gint idx = 0;
+
+    if (name == NULL || *name == '\0')
+        return;
+
+    model = gtk_combo_box_get_model(combo);
+    for (valid = gtk_tree_model_get_iter_first(model, &iter);
+         valid; valid = gtk_tree_model_iter_next(model, &iter), idx++)
+    {
+        gchar *text = NULL;
+        gtk_tree_model_get(model, &iter, 0, &text, -1);
+        if (g_strcmp0(text, name) == 0)
+        {
+            gtk_combo_box_set_active(combo, idx);
+            g_free(text);
+            return;
+        }
+        g_free(text);
+    }
+}
+
 static void primary_rig_selected_cb(GtkComboBox *box, gpointer data)
 {
     GtkRigCtrl *ctrl = GTK_RIG_CTRL(data);
     gchar *buff;
+    gchar *name;
 
     sat_log_log(SAT_LOG_LEVEL_DEBUG, _("%s:%s: Primary device selected: %d"),
                 __FILE__, __func__, gtk_combo_box_get_active(box));
+
+    /* remember the selection for the next session */
+    name = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(box));
+    sat_cfg_set_str(SAT_CFG_STR_RIG_DEVICE, name);
+    g_free(name);
 
     if (ctrl->conf != NULL)
     {
@@ -891,10 +924,16 @@ static void primary_rig_selected_cb(GtkComboBox *box, gpointer data)
             g_free(buff);
         }
 
-        /* update frequency widgets */
-        gtk_freq_knob_set_value(GTK_FREQ_KNOB(ctrl->SatFreqDown),
-                                ctrl->conf->defDnFreq);
-        if (gtk_combo_box_get_active(GTK_COMBO_BOX(ctrl->DevSel2)) == 0)
+        /* update frequency widgets, but never overwrite an active
+           satellite frequency or blank a knob with an unset default (0) */
+        if (!ctrl->engaged && ctrl->conf->defDnFreq > 0.0)
+        {
+            gtk_freq_knob_set_value(GTK_FREQ_KNOB(ctrl->SatFreqDown),
+                                    ctrl->conf->defDnFreq);
+        }
+        if (!ctrl->engaged &&
+            gtk_combo_box_get_active(GTK_COMBO_BOX(ctrl->DevSel2)) == 0 &&
+            ctrl->conf->defUpFreq > 0.0)
         {
             gtk_freq_knob_set_value(GTK_FREQ_KNOB(ctrl->SatFreqUp),
                                     ctrl->conf->defUpFreq);
@@ -924,6 +963,12 @@ static void secondary_rig_selected_cb(GtkComboBox *box, gpointer data)
     sat_log_log(SAT_LOG_LEVEL_DEBUG, _("%s:%s: Secondary device selected: %d"),
                 __FILE__, __func__, gtk_combo_box_get_active(box));
 
+    /* remember the selection for the next session */
+    name2 = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(box));
+    sat_cfg_set_str(SAT_CFG_STR_RIG_DEVICE2,
+                    g_strcmp0(name2, _("None")) == 0 ? NULL : name2);
+    g_free(name2);
+
     if (ctrl->conf2 != NULL)
     {
         g_free(ctrl->conf2->name);
@@ -945,8 +990,12 @@ static void secondary_rig_selected_cb(GtkComboBox *box, gpointer data)
         }
 
         /* reset uplink frequency to what's in ctrl->conf */
-        gtk_freq_knob_set_value(GTK_FREQ_KNOB(ctrl->SatFreqUp),
-                                ctrl->conf->defUpFreq);
+        if (ctrl->conf != NULL && !ctrl->engaged &&
+            ctrl->conf->defUpFreq > 0.0)
+        {
+            gtk_freq_knob_set_value(GTK_FREQ_KNOB(ctrl->SatFreqUp),
+                                    ctrl->conf->defUpFreq);
+        }
 
         return;
     }
@@ -970,8 +1019,12 @@ static void secondary_rig_selected_cb(GtkComboBox *box, gpointer data)
         gtk_combo_box_set_active(GTK_COMBO_BOX(ctrl->DevSel2), 0);
 
         /* update frequency widgets */
-        gtk_freq_knob_set_value(GTK_FREQ_KNOB(ctrl->SatFreqUp),
-                                ctrl->conf->defUpFreq);
+        if (ctrl->conf != NULL && !ctrl->engaged &&
+            ctrl->conf->defUpFreq > 0.0)
+        {
+            gtk_freq_knob_set_value(GTK_FREQ_KNOB(ctrl->SatFreqUp),
+                                    ctrl->conf->defUpFreq);
+        }
 
         return;
     }
@@ -1300,7 +1353,7 @@ static GtkWidget *create_conf_widgets(GtkRigCtrl *ctrl)
     gchar *dirname;       /* directory name */
     gchar **vbuff;
     const gchar *filename; /* file name */
-    gchar *rigname;
+    gchar *rigname, *name;
 
     table = gtk_grid_new();
     gtk_container_set_border_width(GTK_CONTAINER(table), 5);
@@ -1363,7 +1416,12 @@ static GtkWidget *create_conf_widgets(GtkRigCtrl *ctrl)
 
     g_dir_close(dir);
 
-    gtk_combo_box_set_active(GTK_COMBO_BOX(ctrl->DevSel), 0);
+    /* restore last used primary device */
+    name = sat_cfg_get_str(SAT_CFG_STR_RIG_DEVICE);
+    combo_set_active_by_text(GTK_COMBO_BOX(ctrl->DevSel), name);
+    g_free(name);
+    if (gtk_combo_box_get_active(GTK_COMBO_BOX(ctrl->DevSel)) < 0)
+        gtk_combo_box_set_active(GTK_COMBO_BOX(ctrl->DevSel), 0);
     g_signal_connect(ctrl->DevSel, "changed",
                      G_CALLBACK(primary_rig_selected_cb), ctrl);
     gtk_grid_attach(GTK_GRID(table), ctrl->DevSel, 1, 0, 1, 1);
@@ -1413,9 +1471,19 @@ static GtkWidget *create_conf_widgets(GtkRigCtrl *ctrl)
     g_free(dirname);
     g_dir_close(dir);
 
+    /* restore last used secondary device */
+    name = sat_cfg_get_str(SAT_CFG_STR_RIG_DEVICE2);
+    combo_set_active_by_text(GTK_COMBO_BOX(ctrl->DevSel2), name);
+    g_free(name);
+    if (gtk_combo_box_get_active(GTK_COMBO_BOX(ctrl->DevSel2)) < 0)
+        gtk_combo_box_set_active(GTK_COMBO_BOX(ctrl->DevSel2), 0);
+
     g_signal_connect(ctrl->DevSel2, "changed",
                      G_CALLBACK(secondary_rig_selected_cb), ctrl);
     gtk_grid_attach(GTK_GRID(table), ctrl->DevSel2, 1, 1, 1, 1);
+
+    /* load secondary config if one was restored */
+    secondary_rig_selected_cb(GTK_COMBO_BOX(ctrl->DevSel2), ctrl);
 
     /* Engage button */
     ctrl->LockBut = gtk_toggle_button_new_with_label(_("Engage"));
