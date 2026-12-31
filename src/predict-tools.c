@@ -46,6 +46,9 @@
 
 static pass_t  *get_pass_engine(sat_t * sat_in, qth_t * qth, gdouble start,
                                 gdouble maxdt, gdouble min_el);
+static void     find_max_el(sat_t * sat, qth_t * qth, gdouble t1, gdouble t2,
+                            gdouble * tca, gdouble * max_el,
+                            gdouble * maxel_az);
 
 /**
  * \brief SGP4SDP4 driver for doing AOS/LOS calculations.
@@ -163,9 +166,16 @@ gdouble find_aos(sat_t * sat, qth_t * qth, gdouble start, gdouble maxdt)
         while ((aostime == 0.0) && (t <= (start + maxdt)))
         {
 
-            if (fabs(sat->el) < 0.005)
+            if (sat->el >= 0.0 && sat->el < 0.005)
             {
                 aostime = t;
+            }
+            else if (sat->el < 0.0 && sat->el > -0.005)
+            {
+                /* The satellite may peak just below the horizon, so move on
+                   in 1 second steps to see whether it really rises. */
+                t += 1.0 / 86400.0;
+                predict_calc(sat, qth, t);
             }
             else
             {
@@ -190,9 +200,16 @@ gdouble find_aos(sat_t * sat, qth_t * qth, gdouble start, gdouble maxdt)
         while (aostime == 0.0)
         {
 
-            if (fabs(sat->el) < 0.005)
+            if (sat->el >= 0.0 && sat->el < 0.005)
             {
                 aostime = t;
+            }
+            else if (sat->el < 0.0 && sat->el > -0.005)
+            {
+                /* The satellite may peak just below the horizon, so move on
+                   in 1 second steps to see whether it really rises. */
+                t += 1.0 / 86400.0;
+                predict_calc(sat, qth, t);
             }
             else
             {
@@ -345,6 +362,143 @@ gdouble find_prev_aos(sat_t * sat, qth_t * qth, gdouble start)
     return aostime;
 }
 
+/** \brief Get the minimum elevation a pass must reach. */
+static gint get_min_el(void)
+{
+    gint            min_el = sat_cfg_get_int(SAT_CFG_INT_PRED_MIN_EL);
+
+    return (min_el == 0) ? 1 : min_el;
+}
+
+/**
+ * \brief Check whether a pass reaches the minimum elevation.
+ * \param sat Pointer to the satellite data.
+ * \param qth Pointer to the QTH data.
+ * \param aos The AOS time of the pass.
+ * \param los The LOS time of the pass.
+ * \param min_el The minimum elevation.
+ */
+static gboolean pass_reaches_el(sat_t * sat, qth_t * qth, gdouble aos,
+                                gdouble los, gdouble min_el)
+{
+    const gint      num = 20;
+    gdouble         step = (los - aos) / num;
+    gdouble         tca = aos;
+    gdouble         max_el = 0.0;
+    gdouble         az = 0.0;
+    gint            i;
+
+    for (i = 0; i <= num; i++)
+    {
+        predict_calc(sat, qth, aos + i * step);
+        if (sat->el >= min_el)
+            return TRUE;
+
+        if (sat->el > max_el)
+        {
+            max_el = sat->el;
+            tca = aos + i * step;
+        }
+    }
+
+    /* the highest point is usually between two steps */
+    find_max_el(sat, qth, MAX(aos, tca - step), MIN(los, tca + step),
+                &tca, &max_el, &az);
+
+    return (max_el >= min_el);
+}
+
+/**
+ * \brief Update the time of the next AOS and LOS of a satellite.
+ * \param sat Pointer to the satellite data.
+ * \param qth Pointer to the QTH data.
+ * \param start The current time.
+ * \param maxdt The upper time limit in days, must be greater than 0.
+ *
+ * Like get_pass(), this function skips passes that do not reach the minimum
+ * elevation, including the one that is currently in progress. In that case,
+ * both sat->aos and sat->los belong to the next pass that is high enough.
+ *
+ * sat->aos and sat->los are 0.0 if there is no such event. If this is because
+ * all passes are too low, sat->low is TRUE.
+ *
+ * \note Only the aos, los and low fields of sat are changed.
+ */
+void update_events(sat_t * sat, qth_t * qth, gdouble start, gdouble maxdt)
+{
+    sat_t           tmp = *sat;
+    gdouble         end = start + maxdt;
+    gdouble         t = start;
+    gdouble         min_el = get_min_el();
+    gdouble         aos, los;
+    gboolean        low = FALSE;
+
+    sat->aos = 0.0;
+    sat->los = 0.0;
+    sat->low = FALSE;
+
+    predict_calc(&tmp, qth, start);
+    if (!has_aos(&tmp, qth))
+        return;
+
+    while (t < end)
+    {
+        /* the pass only has to start within the time limit, so give the LOS
+           one more day */
+        los = find_los(&tmp, qth, t, end - t + 1.0);
+        if (los == 0.0)
+            break;
+
+        predict_calc(&tmp, qth, t);
+        if (tmp.el > 0.0)
+            aos = find_prev_aos(&tmp, qth, t);
+        else
+            aos = find_aos(&tmp, qth, t, end - t);
+
+        if ((aos == 0.0) || (aos > end))
+            break;
+
+        if (pass_reaches_el(&tmp, qth, aos, los, min_el))
+        {
+            if (sat->los == 0.0)
+                sat->los = los;
+
+            /* the current pass has no upcoming AOS */
+            if (aos >= start)
+            {
+                sat->aos = aos;
+                break;
+            }
+        }
+        else
+        {
+            low = TRUE;
+        }
+
+        t = MAX(los, t) + 0.014;        // +20 min
+    }
+
+    sat->low = low && (sat->los == 0.0);
+}
+
+/**
+ * \brief Check whether a satellite is in a pass that is high enough.
+ * \param sat Pointer to the satellite data.
+ * \return TRUE if the satellite is above the horizon, unless it is in a pass
+ *         that does not reach the minimum elevation.
+ *
+ * The satellite data must be up to date, see update_events(). Satellites that
+ * are always in range have no passes, so the minimum elevation does not apply.
+ */
+gboolean sat_in_pass(sat_t * sat)
+{
+    if ((sat->el <= 0.0) || sat->low)
+        return FALSE;
+
+    /* if the next event is an AOS, the current pass has been skipped */
+    return (sat->aos == 0.0) || (sat->los < sat->aos);
+}
+
 /**
  * \brief Predict the next pass.
  * \param sat Pointer to the satellite data.
@@ -412,12 +566,7 @@ GSList         *get_next_passes(sat_t * sat, qth_t * qth, gdouble maxdt,
  */
 pass_t *get_pass(sat_t * sat_in, qth_t * qth, gdouble start, gdouble maxdt)
 {
-    int      min_ele = sat_cfg_get_int(SAT_CFG_INT_PRED_MIN_EL);
-
-    if (min_ele == 0)
-        min_ele = 1;
-
-    return get_pass_engine(sat_in, qth, start, maxdt, min_ele);
+    return get_pass_engine(sat_in, qth, start, maxdt, get_min_el());
 }
 
 /**
@@ -435,6 +584,46 @@ pass_t         *get_pass_no_min_el(sat_t * sat_in, qth_t * qth, gdouble start,
                                    gdouble maxdt)
 {
     return get_pass_engine(sat_in, qth, start, maxdt, 0.0);
+}
+
+/**
+ * \brief Find the highest point of a pass.
+ * \param sat Pointer to the satellite data.
+ * \param qth Pointer to the location data.
+ * \param t1 Start of the time interval that contains the highest point.
+ * \param t2 End of the time interval.
+ * \param tca Time of the highest known point, updated if a higher one is found.
+ * \param max_el Elevation at tca, updated together with tca.
+ * \param maxel_az Azimuth at tca, updated together with tca.
+ */
+static void find_max_el(sat_t * sat, qth_t * qth, gdouble t1, gdouble t2,
+                        gdouble * tca, gdouble * max_el, gdouble * maxel_az)
+{
+    gdouble         ta, tb, el;
+
+    /* ternary search, stop at 0.1 seconds */
+    while (t2 - t1 > 0.1 / 86400.0)
+    {
+        ta = t1 + (t2 - t1) / 3.0;
+        tb = t2 - (t2 - t1) / 3.0;
+
+        predict_calc(sat, qth, ta);
+        el = sat->el;
+        predict_calc(sat, qth, tb);
+
+        if (el < sat->el)
+            t1 = ta;
+        else
+            t2 = tb;
+    }
+
+    predict_calc(sat, qth, (t1 + t2) / 2.0);
+    if (sat->el > *max_el)
+    {
+        *tca = (t1 + t2) / 2.0;
+        *max_el = sat->el;
+        *maxel_az = sat->az;
+    }
 }
 
 /**
@@ -491,13 +680,23 @@ static pass_t  *get_pass_engine(sat_t * sat_in, qth_t * qth, gdouble start,
      */
     while (!done)
     {
-        /* Find los of next pass or of current pass */
-        los = find_los(sat, qth, t0, maxdt);    // See if a pass is ongoing
-        aos = find_aos(sat, qth, t0, start + maxdt - t0);
+        /* a rejected pass may have ended after the time limit */
+        if ((maxdt > 0.0) && (t0 >= (start + maxdt)))
+            break;
 
-        if (aos > los)
+        /* Find los of next pass or of current pass. The pass only has to
+           start within the time limit, so give the los one more day. */
+        los = find_los(sat, qth, t0,
+                       maxdt > 0.0 ? start + maxdt - t0 + 1.0 : 0.0);
+        predict_calc(sat, qth, t0);
+
+        if (los == 0.0)
+            aos = 0.0;
+        else if (sat->el > 0.0)
             // los is from an currently happening pass, find previous aos
             aos = find_prev_aos(sat, qth, t0);
+        else
+            aos = find_aos(sat, qth, t0, start + maxdt - t0);
 
         /* aos = 0.0 means no aos */
         if (aos == 0.0)
@@ -617,6 +816,12 @@ static pass_t  *get_pass_engine(sat_t * sat_in, qth_t * qth, gdouble start,
 
             pass->details = g_slist_reverse(pass->details);
 
+            /* the highest point is usually between two entries */
+            if (max_el > 0.0)
+                find_max_el(sat, qth, MAX(aos, tca - step),
+                            MIN(los, tca + step), &tca, &max_el,
+                            &pass->maxel_az);
+
             /* calculate satellite data */
             predict_calc(sat, qth, pass->los);
             /* store los_az, max_el and tca */
@@ -680,6 +885,14 @@ GSList         *get_passes(sat_t * sat, qth_t * qth, gdouble start,
     for (i = 0; i < num; i++)
     {
         pass = get_pass(sat, qth, t, maxdt);
+
+        /* get_pass() counts maxdt from t, so the pass may start after our
+           time limit */
+        if ((pass != NULL) && (maxdt > 0.0) && (pass->aos > (start + maxdt)))
+        {
+            free_pass(pass);
+            pass = NULL;
+        }
 
         if (pass != NULL)
         {

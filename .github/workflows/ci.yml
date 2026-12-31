@@ -17,7 +17,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          # git describe needs the full history and tags for the version
+          fetch-depth: 0
 
       - name: Install dependencies
         run: |
@@ -38,43 +41,62 @@ jobs:
         run: make -j2 distcheck
 
   # Cross-compile the Windows 64-bit build on a Linux runner using the
-  # system mingw-w64 toolchain plus an MSYS2-repo dependency sysroot
+  # system mingw-w64 UCRT toolchain plus an MSYS2 UCRT64 dependency sysroot
   # (see doc/BUILDING-WINDOWS.md section 5).
   windows-cross:
     name: Windows 64-bit cross-build (Linux)
     runs-on: ubuntu-latest
+    # Ubuntu 24.04 and 26.04 have no UCRT-targeting MinGW GCC; Debian 13 has
+    container: debian:trixie
     env:
-      TARGET: x86_64-w64-mingw32
+      TARGET: x86_64-w64-mingw32ucrt
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
+      # git must be present before checkout, otherwise there is no .git
       - name: Install toolchain and autotools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential mingw-w64 autoconf automake \
-            libtool autopoint gettext pkg-config python3 zstd zip \
-            libglib2.0-dev-bin
+          apt-get update
+          apt-get install -y build-essential gcc-mingw-w64-ucrt64 autoconf \
+            automake libtool autopoint gettext pkg-config python3 zstd \
+            libglib2.0-dev-bin git ca-certificates
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # git describe needs the full history and tags for the version
+          fetch-depth: 0
+
+      # The checkout is not owned by the container user; git-version-gen
+      # needs git to accept it anyway
+      - name: Mark checkout as safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Bootstrap MSYS2 cross sysroot
-        run: python3 tools/msys2-sysroot.py "$GITHUB_WORKSPACE/sysroot"
+        run: python3 packaging/tools/msys2-sysroot.py "$GITHUB_WORKSPACE/sysroot"
 
       - name: Configure and build
         run: |
           autoreconf -fi
-          ./configure --host=$TARGET --prefix=/mingw64 \
-            PKG_CONFIG_LIBDIR="$GITHUB_WORKSPACE/sysroot/mingw64/lib/pkgconfig"
+          ./configure --host=$TARGET --prefix=/ucrt64 \
+            PKG_CONFIG_LIBDIR="$GITHUB_WORKSPACE/sysroot/ucrt64/lib/pkgconfig"
           make -j2
 
-      - name: Package standalone zip
+      # Use the version chosen by configure, so that the file names match
+      # what the program itself reports
+      - name: Stage standalone package
+        id: package
         run: |
-          sh tools/cross-package.sh . "$GITHUB_WORKSPACE/sysroot" \
-            stage/gpredict-$TARGET
-          (cd stage && zip -qr "../gpredict-$TARGET.zip" "gpredict-$TARGET")
+          version=$(sed -n 's/^VERSION = //p' Makefile)
+          test -n "$version"
+          sh packaging/tools/cross-package.sh . "$GITHUB_WORKSPACE/sysroot" \
+            "stage/gpredict-$version-$TARGET"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # upload-artifact creates the zip file itself, so give it the staging
+      # directory; uploading a zip would result in a zip inside a zip
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: gpredict-windows-x86_64-cross
-          path: gpredict-${{ env.TARGET }}.zip
+          name: gpredict-${{ steps.package.outputs.version }}-windows-x86_64-cross
+          path: stage
+          if-no-files-found: error

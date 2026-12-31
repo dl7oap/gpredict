@@ -72,6 +72,21 @@ static void gtk_sat_module_free_sat(gpointer sat)
     gtk_sat_data_free_sat(SAT(sat));
 }
 
+/**
+ * Check whether autotrack can use a satellite as target now.
+ *
+ * Satellites without LOS would never be released again, so they must be above
+ * the minimum elevation.
+ */
+static gboolean autotrack_in_range(sat_t * sat)
+{
+    if (sat->los > 0.0)
+        return sat_in_pass(sat);
+
+    return (sat->el > sat_cfg_get_int(SAT_CFG_INT_PRED_MIN_EL)) &&
+        sat_in_pass(sat);
+}
+
 static void update_autotrack(GtkSatModule * module)
 {
     GList          *satlist = NULL;
@@ -80,13 +95,12 @@ static void update_autotrack(GtkSatModule * module)
     guint           i, n;
     double          next_aos;
     gint            next_sat;
-    int             min_ele = sat_cfg_get_int(SAT_CFG_INT_PRED_MIN_EL);
 
     if (module->target > 0)
         sat = g_hash_table_lookup(module->satellites, &module->target);
 
-    /* do nothing if current target is still above horizon */
-    if (sat != NULL && sat->el > min_ele)
+    /* do nothing if current target is still in a pass */
+    if (sat != NULL && autotrack_in_range(sat))
         return;
 
     /* set target to satellite with next AOS */
@@ -104,8 +118,8 @@ static void update_autotrack(GtkSatModule * module)
     {
         sat = (sat_t *) iter->data;
 
-        /* if sat is above horizon, select it and we are done */
-        if (sat->el > min_ele)
+        /* if sat is in a pass, select it and we are done */
+        if (autotrack_in_range(sat))
         {
             next_sat = sat->tle.catnr;
             break;
@@ -652,11 +666,10 @@ static void gtk_sat_module_update_sat(gpointer key, gpointer val,
     {
         /* Note that has_aos may return TRUE for geostationary sats
            whose orbit deviate from a true-geostat orbit, however,
-           find_aos and find_los will not go beyond the time limit
-           we specify (in those cases they return 0.0 for AOS/LOS times.
+           update_events will not go beyond the time limit
+           we specify (in those cases it sets the AOS/LOS times to 0.0.
            We use SAT_CFG_INT_PRED_LOOK_AHEAD for upper time limit */
-        sat->aos = find_aos(sat, module->qth, daynum, maxdt);
-        sat->los = find_los(sat, module->qth, daynum, maxdt);
+        update_events(sat, module->qth, daynum, maxdt);
     }
     /*
        Update AOS and LOS for this satellite if it was known and is before
@@ -669,12 +682,15 @@ static void gtk_sat_module_update_sat(gpointer key, gpointer val,
        for that satellite.
 
        The conditional aos > 0.0 is a short hand for saying that the
-       aos was successfully computed before. find_aos returns 0.0 when it
-       cannot find an AOS.
+       aos was successfully computed before. update_events sets it to 0.0
+       when it cannot find an AOS.
 
-       This code should not execute find_aos(los) if the conditional before
+       This code should not execute update_events if the conditional before
        is triggered as the newly computed aos(los) should either be in
        the future (aos > daynum) or (aos == 0 ).
+
+       update_events skips passes that do not reach the minimum elevation,
+       see sat_in_pass for how to tell whether the current pass is one.
 
        Single sat/list/event/map views all use these values and they
        should be up to date.
@@ -694,13 +710,16 @@ static void gtk_sat_module_update_sat(gpointer key, gpointer val,
        practical matter the above code handles time reversing acceptably
        for most circumstances.
      */
-    if (sat->aos > 0 && sat->aos < daynum)
-        sat->aos = find_aos(sat, module->qth, daynum, maxdt);
-
-    if (sat->los > 0 && sat->los < daynum)
-        sat->los = find_los(sat, module->qth, daynum, maxdt);
+    if ((sat->aos > 0 && sat->aos < daynum) ||
+        (sat->los > 0 && sat->los < daynum))
+        update_events(sat, module->qth, daynum, maxdt);
 
     predict_calc(sat, module->qth, daynum);
+
+    /* If the time went backwards into an earlier pass, the events are those of
+       a later pass and sat_in_pass would take the current one for too low. */
+    if ((daynum < module->tmgPdnum) && (sat->el > 0.0))
+        update_events(sat, module->qth, daynum, maxdt);
 }
 
 /** Module timeout callback. */
@@ -736,6 +755,10 @@ static gboolean gtk_sat_module_timeout_cb(gpointer module)
 
         break;
     }
+
+    /* radio and rotator control must keep tracking while module is hidden */
+    if (mod->rigctrl || mod->rotctrl)
+        needupdate = TRUE;
 
     if (needupdate)
     {
@@ -773,7 +796,7 @@ static gboolean gtk_sat_module_timeout_cb(gpointer module)
         if (mod->event_count == mod->event_timeout ||
             qth_small_dist(mod->qth, mod->qth_event) > 1.0)
         {
-            mod->event_count = 0;       // will trigger find_aos() and find_los()
+            mod->event_count = 0;       // will trigger update_events()
         }
 
         /* if the events are going to be recalculated store the position */
@@ -786,6 +809,9 @@ static gboolean gtk_sat_module_timeout_cb(gpointer module)
         if (mod->satellites != NULL)
             g_hash_table_foreach(mod->satellites,
                                  gtk_sat_module_update_sat, module);
+
+        /* the events are up to date now, don't calculate them again below */
+        mod->event_count++;
 
         /* update children */
         for (i = 0; i < mod->nviews; i++)
@@ -816,8 +842,6 @@ static gboolean gtk_sat_module_timeout_cb(gpointer module)
            when running at max throttle */
         if (mod->skg)
             update_skg(mod);
-
-        mod->event_count++;
 
         /* store time keeping variables */
         mod->rtPrev = mod->rtNow;

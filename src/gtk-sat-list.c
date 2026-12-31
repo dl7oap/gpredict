@@ -38,6 +38,7 @@
 #include "locator.h"
 #include "mod-cfg-get-param.h"
 #include "orbit-tools.h"
+#include "predict-tools.h"
 #include "sat-cfg.h"
 #include "sat-info.h"
 #include "sat-log.h"
@@ -113,29 +114,30 @@ const gchar    *SAT_LIST_COL_HINT[SAT_LIST_COL_NUMBER] = {
 const gfloat    SAT_LIST_COL_XALIGN[SAT_LIST_COL_NUMBER] = {
     0.0,                        // name
     0.5,                        // catnum
-    1.0,                        // az
-    1.0,                        // el
+    0.5,                        // az
+    0.5,                        // el
     0.5,                        // direction
-    0.0,                        // RA
-    0.0,                        // dec
-    1.0,                        // range
-    1.0,                        // range rate
+    0.5,                        // RA
+    0.5,                        // dec
+    0.5,                        // range
+    0.5,                        // range rate
     0.5,                        // next event
     0.5,                        // AOS
     0.5,                        // LOS
-    1.0,                        // lat
-    1.0,                        // lon
+    0.5,                        // lat
+    0.5,                        // lon
     0.5,                        // SSP
     0.5,                        // footprint
-    1.0,                        // alt
-    0.0,                        // vel
-    0.0,                        // doppler
-    0.0,                        // loss
-    0.0,                        // delay
-    0.0,                        // MA
-    0.0,                        // phase
-    1.0,                        // orbit
+    0.5,                        // alt
+    0.5,                        // vel
+    0.5,                        // doppler
+    0.5,                        // loss
+    0.5,                        // delay
+    0.5,                        // MA
+    0.5,                        // phase
+    0.0,                        // orbit
     0.5,                        // visibility
+    0.5,                        // Decayed
     0.0,                        // Operational Status
 };
 
@@ -351,7 +353,9 @@ GtkWidget      *gtk_sat_list_new(GKeyFile * cfgdata, GHashTable * sats,
     for (i = 0; i < SAT_LIST_COL_NUMBER; i++)
     {
         renderer = gtk_cell_renderer_text_new();
-        g_object_set(G_OBJECT(renderer), "xalign", SAT_LIST_COL_XALIGN[i],
+        g_object_set(G_OBJECT(renderer),
+                     "xalign", SAT_LIST_COL_XALIGN[i],
+                     "xpad", 5,     /* pixel on both left and right */
                      NULL);
 
         /* in win32 use special font for direction column because default font
@@ -371,7 +375,7 @@ GtkWidget      *gtk_sat_list_new(GKeyFile * cfgdata, GHashTable * sats,
         gtk_tree_view_insert_column(GTK_TREE_VIEW(satlist->treeview), column, -1);
 
         /* only aligns the headers */
-        gtk_tree_view_column_set_alignment(column, 0.5);
+        gtk_tree_view_column_set_alignment(column, SAT_LIST_COL_XALIGN[i]);
 
         /* set sort id */
         gtk_tree_view_column_set_sort_column_id(column, i);
@@ -389,8 +393,6 @@ GtkWidget      *gtk_sat_list_new(GKeyFile * cfgdata, GHashTable * sats,
     filter = gtk_tree_model_filter_new(model, NULL);
     sortable = gtk_tree_model_sort_new_with_model(filter);
     satlist->sortable = sortable;
-    gtk_tree_model_filter_set_visible_column(GTK_TREE_MODEL_FILTER(filter),
-                                             SAT_LIST_COL_DECAY);
     gtk_tree_view_set_model(GTK_TREE_VIEW(satlist->treeview), sortable);
 
     /* We need a special sort function for AOS/LOS events that works
@@ -508,7 +510,7 @@ static void sat_list_add_satellites(gpointer key, gpointer value,
                        SAT_LIST_COL_PHASE, sat->phase,
                        SAT_LIST_COL_ORBIT, sat->orbit, 
                        SAT_LIST_COL_STAT_OPERATIONAL, (char *) sat->tle.status,
-                       SAT_LIST_COL_DECAY, !decayed(sat), -1);
+                       SAT_LIST_COL_DECAY, decayed(sat), -1);
 }
 
 /** Update satellites */
@@ -617,10 +619,10 @@ static gboolean sat_list_update_sats(GtkTreeModel * model, GtkTreePath * path,
                            SAT_LIST_COL_MA, sat->ma,
                            SAT_LIST_COL_PHASE, sat->phase,
                            SAT_LIST_COL_ORBIT, sat->orbit,
-                           SAT_LIST_COL_DECAY, !decayed(sat),
+                           SAT_LIST_COL_DECAY, decayed(sat),
                            SAT_LIST_COL_BOLD,
-                           (sat->el >
-                            0.0) ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL,
+                           sat_in_pass(sat) ?
+                           PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL,
                            -1);
 
         /* doppler shift @ 100 MHz */
@@ -750,7 +752,7 @@ static gboolean sat_list_update_sats(GtkTreeModel * model, GtkTreePath * path,
             gchar          *alstr;
 
 
-            if (sat->aos > sat->los)
+            if (sat_in_pass(sat))
             {
                 /* next event is LOS */
                 number = sat->los;

@@ -78,13 +78,19 @@ autogen.sh script as you would to the configure script.
 If you want to know more about installation options refer to the INSTALL file
 (not for beginners).
 
+Debian and Ubuntu packages
+--------------------------
+
+Packages for Debian 13, Ubuntu 24.04 and Ubuntu 26.04 are created by the CI.
+See packaging/debian/README.source for how to build them yourself.
+
 Windows
 -------
 
 Native MSYS2/MinGW-w64 builds and Linux cross-builds (which the CI uses
 to produce Windows artifacts) are documented in doc/BUILDING-WINDOWS.md;
-the sysroot/packaging helpers live in tools/. The legacy win32/Makefile
-flow is described in win32/README.
+the sysroot/packaging helpers live in packaging/tools/. The legacy
+packaging/win32/Makefile flow is described in packaging/win32/README.
 
 
 Using Gpredict

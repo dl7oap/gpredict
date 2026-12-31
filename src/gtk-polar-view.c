@@ -32,6 +32,7 @@
 #include "gtk-sat-data.h"
 #include "mod-cfg-get-param.h"
 #include "orbit-tools.h"
+#include "predict-tools.h"
 #include "sat-cfg.h"
 #include "sat-info.h"
 #include "sat-log.h"
@@ -500,7 +501,7 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
         pango_layout_set_text(layout, polv->sel_text, -1);
         pango_layout_get_pixel_size(layout, &tw, &th);
         cairo_move_to(cr, polv->cx + polv->r + 2 * POLV_LINE_EXTRA - tw,
-                      polv->cy + polv->r + POLV_LINE_EXTRA);
+                      polv->cy + polv->r - 2 * POLV_LINE_EXTRA);
         pango_cairo_show_layout(cr, layout);
         pango_layout_set_alignment(layout, PANGO_ALIGN_LEFT);
     }
@@ -892,6 +893,9 @@ GtkWidget *gtk_polar_view_new(GKeyFile *cfgdata, GHashTable *sats, qth_t *qth)
 static void update_polv_size(GtkPolarView *polv)
 {
     GtkAllocation allocation;
+    GHashTableIter iter;
+    gpointer value;
+    sat_obj_t *obj;
 
     if (gtk_widget_get_realized(GTK_WIDGET(polv)))
     {
@@ -904,6 +908,17 @@ static void update_polv_size(GtkPolarView *polv)
 
         /* Update satellite positions */
         g_hash_table_foreach(polv->sats, update_sat, polv);
+
+        /* Sky tracks are stored in canvas coordinates, so recompute them */
+        g_hash_table_iter_init(&iter, polv->obj);
+        while (g_hash_table_iter_next(&iter, NULL, &value))
+        {
+            obj = SAT_OBJ(value);
+            if (obj->showtrack && obj->pass)
+                gtk_polar_view_create_track(polv, obj, NULL);
+        }
+
+        gtk_widget_queue_draw(polv->canvas);
     }
 }
 
@@ -1050,8 +1065,8 @@ static void update_sat(gpointer key, gpointer value, gpointer data)
         }
     }
 
-    /* if sat is out of range */
-    if ((sat->el < 0.00) || decayed(sat))
+    /* if sat is out of range or the pass is too low */
+    if (!sat_in_pass(sat) || decayed(sat))
     {
         obj = SAT_OBJ(g_hash_table_lookup(polv->obj, catnum));
 

@@ -49,6 +49,9 @@
 #include <netdb.h>      /* gethostbyname() */
 #include <netinet/in.h> /* struct sockaddr_in */
 #include <sys/socket.h> /* socket(), connect(), send() */
+#include <sys/select.h> /* select() */
+#include <sys/time.h>   /* struct timeval */
+#include <errno.h>
 #else
 #include <winsock2.h>
 #endif
@@ -67,6 +70,9 @@
 #define AZEL_FMTSTR "%7.2f\302\260"
 #define MAX_ERROR_COUNT 5
 #define WR_DEL 5000 /* delay in usec to wait between write and read commands */
+/* Max time to wait for rigctld to accept a command or send a reply. Without
+   this a rigctld that never answers blocks the controller thread forever. */
+#define RIGCTLD_TIMEOUT_MS 3000
 
 /* radio control functions */
 static void exec_rx_cycle(GtkRigCtrl *ctrl);
@@ -167,7 +173,8 @@ static void gtk_rig_ctrl_init(GtkRigCtrl *ctrl, gpointer g_class)
     ctrl->trsplist = NULL;
     ctrl->trsplock = FALSE;
     ctrl->tracking = FALSE;
-    ctrl->prev_ele = 0.0;
+    ctrl->in_pass = FALSE;
+    ctrl->prev_in_pass = FALSE;
     ctrl->sock = 0;
     ctrl->sock2 = 0;
     g_mutex_init(&(ctrl->busy));
@@ -216,8 +223,8 @@ static void update_count_down(GtkRigCtrl *ctrl, gdouble t)
     guint h, m, s;
     gchar *aoslos;
 
-    /* select AOS or LOS time depending on target elevation */
-    if (ctrl->target->el < 0.0)
+    /* select AOS or LOS time depending on whether target is in a pass */
+    if (!sat_in_pass(ctrl->target))
     {
         targettime = ctrl->target->aos;
         aoslos = g_strdup_printf(_("AOS in"));
@@ -228,7 +235,8 @@ static void update_count_down(GtkRigCtrl *ctrl, gdouble t)
         aoslos = g_strdup_printf(_("LOS in"));
     }
 
-    delta = targettime - t;
+    /* no event if targettime is 0.0 */
+    delta = MAX(targettime - t, 0.0);
 
     /* convert julian date to seconds */
     s = (guint)(delta * 86400);
@@ -278,6 +286,7 @@ void gtk_rig_ctrl_update(GtkRigCtrl *ctrl, gdouble t)
         gtk_label_set_text(GTK_LABEL(ctrl->SatEl), buff);
         g_free(buff);
 
+        ctrl->in_pass = sat_in_pass(ctrl->target);
         update_count_down(ctrl, t);
 
         if (sat_cfg_get_bool(SAT_CFG_BOOL_USE_IMPERIAL))
@@ -679,7 +688,8 @@ static void sat_selected_cb(GtkComboBox *satsel, gpointer data)
                 break;
             }
         }
-        ctrl->prev_ele = ctrl->target->el;
+        ctrl->in_pass = sat_in_pass(ctrl->target);
+        ctrl->prev_in_pass = ctrl->in_pass;
 
         /* update next pass */
         if (ctrl->pass != NULL)
@@ -1810,6 +1820,70 @@ static gboolean icom_dispatch_command(GtkRigCtrl * ctrl, radio_conf_t * conf,
     return ok;
 }
 
+/* Apply RIGCTLD_TIMEOUT_MS to send(), recv() and (on Linux) connect(). */
+static void set_rigctld_socket_timeout(gint sock)
+{
+#ifndef _WIN32
+    struct timeval tv;
+
+    tv.tv_sec = RIGCTLD_TIMEOUT_MS / 1000;
+    tv.tv_usec = (RIGCTLD_TIMEOUT_MS % 1000) * 1000;
+#else
+    DWORD tv = RIGCTLD_TIMEOUT_MS;
+#endif
+
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv,
+                   sizeof(tv)) != 0 ||
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv,
+                   sizeof(tv)) != 0)
+    {
+        sat_log_log(SAT_LOG_LEVEL_ERROR,
+                    _("%s: Failed to set socket timeout"), __func__);
+    }
+}
+
+static gboolean rigctld_recv_timed_out(void)
+{
+#ifndef _WIN32
+    return (errno == EAGAIN || errno == EWOULDBLOCK);
+#else
+    return (WSAGetLastError() == WSAETIMEDOUT);
+#endif
+}
+
+/*
+ * Discard any bytes already waiting on the socket.
+ *
+ * If an earlier command timed out and rigctld answered late, that answer is
+ * still queued and would otherwise be read as the reply to the next command,
+ * leaving every following reply one step out of sync.
+ */
+static void drain_rigctld_socket(gint sock)
+{
+    gchar junk[256];
+    fd_set rfds;
+    struct timeval tv;
+    gint size;
+
+    for (;;)
+    {
+        FD_ZERO(&rfds);
+        FD_SET(sock, &rfds);
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+        if (select(sock + 1, &rfds, NULL, NULL, &tv) <= 0)
+            break;
+
+        size = recv(sock, junk, sizeof(junk), 0);
+        if (size <= 0)
+            break;
+
+        sat_log_log(SAT_LOG_LEVEL_DEBUG,
+                    _("%s: Discarded %d stale bytes from rigctld"), __func__,
+                    size);
+    }
+}
+
 static gboolean _send_rigctld_command(GtkRigCtrl *ctrl, gint sock, gchar *buff,
                                       gchar *buffout, gint sizeout)
 {
@@ -1838,6 +1912,9 @@ static gboolean _send_rigctld_command(GtkRigCtrl *ctrl, gint sock, gchar *buff,
     sat_log_log(SAT_LOG_LEVEL_DEBUG,
                 _("%s:%s: sending %d bytes to rigctld as \"%s\""), __FILE__,
                 __func__, size, buff);
+
+    drain_rigctld_socket(sock);
+
     /* send command */
     written = send(sock, buff, strlen(buff), 0);
     if (written != size)
@@ -1855,8 +1932,14 @@ static gboolean _send_rigctld_command(GtkRigCtrl *ctrl, gint sock, gchar *buff,
     size = recv(sock, buffout, sizeout - 1, 0);
     if (size == -1)
     {
-        sat_log_log(SAT_LOG_LEVEL_ERROR, _("%s: rigctld port closed"),
-                    __func__);
+        buffout[0] = '\0';
+        if (rigctld_recv_timed_out())
+            sat_log_log(SAT_LOG_LEVEL_ERROR,
+                        _("%s: No reply from rigctld within %d ms"), __func__,
+                        RIGCTLD_TIMEOUT_MS);
+        else
+            sat_log_log(SAT_LOG_LEVEL_ERROR, _("%s: rigctld port closed"),
+                        __func__);
         return FALSE;
     }
 
@@ -2753,6 +2836,22 @@ static void exec_dual_rig_cycle(GtkRigCtrl *ctrl)
     } /* else dialchange on downlink */
 }
 
+/*
+ * Return the vfo_opt setting of the rigctld behind the given socket.
+ *
+ * In dual-rig mode each rigctld negotiates vfo_opt independently, so commands
+ * sent to sock2 must use conf2->vfo_opt. Using the wrong setting sends e.g.
+ * "F 145000000" to a rigctld expecting "F <VFO> <freq>", which then waits
+ * forever for the missing argument and hangs the controller.
+ */
+static gboolean sock_vfo_opt(GtkRigCtrl *ctrl, gint sock)
+{
+    if (ctrl->conf2 != NULL && sock == ctrl->sock2)
+        return ctrl->conf2->vfo_opt;
+
+    return ctrl->conf->vfo_opt;
+}
+
 static gboolean get_ptt(GtkRigCtrl *ctrl, gint sock)
 {
     gchar *buff, **vbuff;
@@ -2763,7 +2862,7 @@ static gboolean get_ptt(GtkRigCtrl *ctrl, gint sock)
     if (ctrl->conf->ptt == PTT_TYPE_CAT)
     {
         /* send command get_ptt (t) */
-        if (ctrl->conf->vfo_opt)
+        if (sock_vfo_opt(ctrl, sock))
             buff = g_strdup_printf("t currVFO\x0a");
         else
             buff = g_strdup_printf("t\x0a");
@@ -2771,7 +2870,7 @@ static gboolean get_ptt(GtkRigCtrl *ctrl, gint sock)
     else
     {
         /* send command \get_dcd */
-        if (ctrl->conf->vfo_opt)
+        if (sock_vfo_opt(ctrl, sock))
             buff = g_strdup_printf("%c currVFO\x0a", 0x8b);
         else
             buff = g_strdup_printf("%c\x0a", 0x8b);
@@ -2800,14 +2899,14 @@ static gboolean set_ptt(GtkRigCtrl *ctrl, gint sock, gboolean ptt)
     /* send command */
     if (ptt == TRUE)
     {
-        if (ctrl->conf->vfo_opt)
+        if (sock_vfo_opt(ctrl, sock))
             buff = g_strdup_printf("T currVFO 1\x0aq\x0a");
         else
             buff = g_strdup_printf("T 1\x0aq\x0a");
     }
     else
     {
-        if (ctrl->conf->vfo_opt)
+        if (sock_vfo_opt(ctrl, sock))
             buff = g_strdup_printf("T currVFO 0\x0aq\x0a");
         else
             buff = g_strdup_printf("T 0\x0aq\x0a");
@@ -2827,16 +2926,18 @@ static gboolean set_ptt(GtkRigCtrl *ctrl, gint sock, gboolean ptt)
  *         occurred.
  *
  * This function checks whether AOS or LOS just happened and sends the
- * appropriate signal to the RIG if this signalling is enabled.
+ * appropriate signal to the RIG if this signalling is enabled. Passes that do
+ * not reach the minimum elevation are ignored.
  */
 static gboolean check_aos_los(GtkRigCtrl *ctrl)
 {
     gboolean retcode = TRUE;
+    gboolean in_pass = ctrl->in_pass; /* may be updated by the main thread */
     gchar retbuf[10];
 
     if (ctrl->engaged && ctrl->tracking)
     {
-        if (ctrl->prev_ele < 0.0 && ctrl->target->el >= 0.0)
+        if (!ctrl->prev_in_pass && in_pass)
         {
             /* AOS has occurred */
             if (ctrl->conf->signal_aos)
@@ -2867,7 +2968,7 @@ static gboolean check_aos_los(GtkRigCtrl *ctrl)
                 }
             }
         }
-        else if (ctrl->prev_ele >= 0.0 && ctrl->target->el < 0.0)
+        else if (ctrl->prev_in_pass && !in_pass)
         {
             /* LOS has occurred */
             if (ctrl->conf->signal_los)
@@ -2900,7 +3001,7 @@ static gboolean check_aos_los(GtkRigCtrl *ctrl)
         }
     }
 
-    ctrl->prev_ele = ctrl->target->el;
+    ctrl->prev_in_pass = in_pass;
 
     return retcode;
 }
@@ -2917,7 +3018,7 @@ static gboolean set_freq_simplex(GtkRigCtrl *ctrl, gint sock, gdouble freq)
     gchar buffback[128];
     gboolean retcode;
 
-    if (ctrl->conf->vfo_opt)
+    if (sock_vfo_opt(ctrl, sock))
         buff = g_strdup_printf("F currVFO %10.0f\x0a", freq);
     else
         buff = g_strdup_printf("F %10.0f\x0a", freq);
@@ -3008,7 +3109,7 @@ static gboolean get_freq_simplex(GtkRigCtrl *ctrl, gint sock, gdouble *freq)
     gboolean retcode;
     gboolean retval = TRUE;
 
-    if (ctrl->conf->vfo_opt)
+    if (sock_vfo_opt(ctrl, sock))
         buff = g_strdup_printf("f currVFO\x0a");
     else
         buff = g_strdup_printf("f\x0a");
@@ -3271,6 +3372,8 @@ static gboolean open_rigctld_socket(radio_conf_t *conf, gint *sock)
         sat_log_log(SAT_LOG_LEVEL_DEBUG,
                     _("%s: Network socket created successfully"), __func__);
     }
+
+    set_rigctld_socket_timeout(*sock);
 
     memset(&ServAddr, 0, sizeof(ServAddr)); /* Zero out structure */
     ServAddr.sin_family = AF_INET;          /* Internet address family */
@@ -3635,6 +3738,9 @@ GtkWidget *gtk_rig_ctrl_new(GtkSatModule *module)
 
     if (rigctrl->target != NULL)
     {
+        rigctrl->in_pass = sat_in_pass(rigctrl->target);
+        rigctrl->prev_in_pass = rigctrl->in_pass;
+
         /* get next pass for target satellite */
         GTK_RIG_CTRL(widget)->pass =
             get_next_pass(rigctrl->target, rigctrl->qth, 3.0);

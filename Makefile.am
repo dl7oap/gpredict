@@ -11,15 +11,22 @@ dist-hook:
 pkgdata_DATA = AUTHORS NEWS README COPYING
 
 EXTRA_DIST = \
-	autogen.sh            \
-	git-version-gen       \
-	snap/snapcraft.yaml   \
-	win32/build-config.h  \
-	win32/config.mk       \
-	win32/gpredict.rc     \
-	win32/Makefile        \
-	win32/README          \
-	win32/resource.h      \
-	win32/win32-fetch.c   \
-	win32/win32-fetch.h   \
-	win32/icons/gpredict-icon.ico
+	autogen.sh                       \
+	git-version-gen                  \
+	packaging/debian/control         \
+	packaging/debian/copyright       \
+	packaging/debian/gpredict.docs   \
+	packaging/debian/gpredict.lintian-overrides \
+	packaging/debian/README.source   \
+	packaging/debian/rules           \
+	packaging/debian/source/format   \
+	packaging/snap/snapcraft.yaml    \
+	packaging/win32/build-config.h   \
+	packaging/win32/config.mk        \
+	packaging/win32/gpredict.rc      \
+	packaging/win32/Makefile         \
+	packaging/win32/README           \
+	packaging/win32/resource.h       \
+	packaging/win32/win32-fetch.c    \
+	packaging/win32/win32-fetch.h    \
+	packaging/win32/icons/gpredict-icon.ico
