@@ -171,11 +171,27 @@ die Satelliten-VFOs; es gilt danach weiterhin MAIN = RX, SUB = TX.
 Wichtig: Im Sat-Modus ist jedes VFO fest auf ein Band eingelegt –
 Frequenz-Schreibbefehle (`05`) für ein anderes Band werden mit NG abgelehnt.
 Die Bänder werden beim Einschalten übernommen und können gegenüber der
-gewünschten Richtung vertauscht sein. Gpredict liest deshalb nach dem
-Einschalten die MAIN-Frequenz und tauscht bei Bedarf MAIN/SUB mit `07 B0`
-(am Gerät verifiziert). Nach einem Sat-Mode-Wechsel oder Band-Tausch wird die
-Dial-Synchronisation invalidiert, damit das Zurücklesen nicht als
-Benutzerabstimmung fehlinterpretiert wird.
+gewünschten Richtung vertauscht sein. Gpredict liest deshalb beim Engage und
+bei einem Wechsel von Satellit oder Transponder die MAIN- und SUB-Frequenz
+und vergleicht sie mit der gewünschten Downlink-/Uplink-Frequenz (aus den
+Satelliten-Frequenzknöpfen, inkl. Doppler und Konverter-LO – nicht aus den
+Radio-Knöpfen, die vor dem ersten Zyklus noch die Frequenzen des vorherigen
+Satelliten enthalten). Ist die Zuordnung vertauscht, werden MAIN/SUB mit
+`07 B0` getauscht (am Gerät verifiziert). Nach einem Sat-Mode-Wechsel oder
+Band-Tausch wird die Dial-Synchronisation invalidiert, damit das Zurücklesen
+nicht als Benutzerabstimmung fehlinterpretiert wird.
+
+### 4.4 Simplex-Kanäle
+
+Der Satellitenmodus der IC-9700 erfordert unterschiedliche Bänder für MAIN
+und SUB. Bei Simplex- oder Beacon-Transpondern ohne eigenen Uplink bzw. mit
+Up- und Downlink im selben Band (z. B. ISS APRS auf 145,825 MHz) wird der
+Satellitenmodus deshalb ausgeschaltet (`16 5A 00`) und **nur MAIN**
+gesteuert: kein Band-Tausch, kein SUB-Frequenz- oder Modusbefehl, kein
+Fokuswechsel auf SUB. Der Modus wird auf MAIN gesetzt (AFSK → FM), und die
+Downlink-Frequenz kann auf jedem Band frei eingestellt werden. Beim Wechsel
+zwischen Simplex und Duplex (auch im laufenden Betrieb) werden Satellitenmodus,
+Modi und Bandzuordnung entsprechend angepasst.
 
 ---
 
@@ -370,8 +386,8 @@ gefolgt von `set satellite mode ON: OK` und `satellite mode now: ON`.
   implementiert; sie loggt einen Fehler und liefert `FALSE` (der Build läuft
   weiter).
 - Der Satellitenmodus wird beim Disengage **nicht** ausgeschaltet.
-- Modes werden nur beim Engage gesetzt, nicht bei Transponderwechsel im
-  laufenden Betrieb.
+- Modes werden beim Engage und bei Transponderwechsel gesetzt, nicht in
+  jedem Zyklus.
 - Filterbreite ist immer FIL1.
 - Die CI-V-Adresse ist pro Gerätekonfiguration, nicht pro Band.
 - Kein CTS/RTS-Handshake; 8N1.

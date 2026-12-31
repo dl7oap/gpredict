@@ -92,6 +92,8 @@ static gboolean unset_toggle(GtkRigCtrl *ctrl, gint sock);
 static gboolean get_freq_toggle(GtkRigCtrl *ctrl, gint sock, gdouble *freq);
 static gboolean get_ptt(GtkRigCtrl *ctrl, gint sock);
 static gboolean set_ptt(GtkRigCtrl *ctrl, gint sock, gboolean ptt);
+static gboolean send_rigctld_command(GtkRigCtrl *ctrl, gint sock, gchar *buff,
+                                     gchar *buffout, gint sizeout);
 
 /*  add thread for hamlib communication */
 gpointer rigctl_run(gpointer data);
@@ -179,6 +181,7 @@ static void gtk_rig_ctrl_init(GtkRigCtrl *ctrl, gpointer g_class)
     ctrl->sock2 = 0;
     g_mutex_init(&(ctrl->busy));
     ctrl->engaged = FALSE;
+    ctrl->sat_bands_check = FALSE;
     ctrl->delay = 1000;
     ctrl->timerid = 0;
     ctrl->errcnt = 0;
@@ -698,6 +701,9 @@ static void sat_selected_cb(GtkComboBox *satsel, gpointer data)
 
         /* read transponders for new target */
         load_trsp_list(ctrl);
+
+        /* the new satellite may use the opposite band assignment */
+        ctrl->sat_bands_check = TRUE;
     }
     else
     {
@@ -778,6 +784,9 @@ static void trsp_selected_cb(GtkComboBox *box, gpointer data)
     {
         ctrl->trsp = (trsp_t *)g_slist_nth_data(ctrl->trsplist, i);
         trsp_tune_cb(NULL, data);
+
+        /* a different transponder can have uplink/downlink on swapped bands */
+        ctrl->sat_bands_check = TRUE;
     }
     else
     {
@@ -1039,6 +1048,7 @@ static void rig_engaged_cb(GtkToggleButton *button, gpointer data)
         gtk_widget_set_sensitive(ctrl->DevSel, FALSE);
         gtk_widget_set_sensitive(ctrl->DevSel2, FALSE);
         ctrl->engaged = TRUE;
+        ctrl->sat_bands_check = TRUE;
 
         /*  start worker thread... */
         ctrl->rigctlq = g_async_queue_new();
@@ -1522,8 +1532,8 @@ static gint icom_mode_from_trsp(const gchar * mode)
 
     up = g_ascii_strup(mode, -1);
 
-    if (g_str_has_prefix(up, "FM"))
-        code = 0x05;
+    if (g_str_has_prefix(up, "FM") || g_str_has_prefix(up, "AFSK"))
+        code = 0x05;        /* AFSK packet (e.g. ISS APRS) uses FM */
     else if (g_str_has_prefix(up, "USB"))
         code = 0x01;
     else if (g_str_has_prefix(up, "LSB"))
@@ -1538,25 +1548,113 @@ static gint icom_mode_from_trsp(const gchar * mode)
     return code;
 }
 
+/* Return the IC-9700 band for a frequency: 1=2m, 2=70cm, 3=23cm, 0=other. */
+static gint icom_band(gdouble freq)
+{
+    if (freq >= 144.0e6 && freq <= 148.0e6)
+        return 1;
+    if (freq >= 430.0e6 && freq <= 450.0e6)
+        return 2;
+    if (freq >= 1240.0e6 && freq <= 1300.0e6)
+        return 3;
+    return 0;
+}
+
+/*
+ * A transponder is simplex for the IC-9700 when it has no separate uplink
+ * (downlink-only beacon) or when uplink and downlink fall into the same
+ * band (e.g. ISS APRS on 145.825 MHz). The IC-9700 satellite mode requires
+ * different bands for MAIN and SUB, so such channels must be operated on
+ * the single MAIN VFO with satellite mode switched off.
+ */
+static gboolean icom_is_simplex(GtkRigCtrl * ctrl)
+{
+    gdouble down, up;
+    gint band_down, band_up;
+
+    if (ctrl->conf == NULL || ctrl->trsp == NULL || !is_icom_serial(ctrl->conf))
+        return FALSE;
+
+    if (ctrl->trsp->uplow == 0 && ctrl->trsp->uphigh == 0)
+        return TRUE;
+
+    down = gtk_freq_knob_get_value(GTK_FREQ_KNOB(ctrl->SatFreqDown));
+    up = gtk_freq_knob_get_value(GTK_FREQ_KNOB(ctrl->SatFreqUp));
+
+    if (ctrl->tracking)
+    {
+        down += ctrl->dd;
+        up += ctrl->du;
+    }
+    down -= ctrl->conf->lo;
+    up -= ctrl->conf->loup;
+
+    if (down <= 0.0 || up <= 0.0)
+        return (down > 0.0 && up <= 0.0);
+
+    band_down = icom_band(down);
+    band_up = icom_band(up);
+    if (band_down > 0 && band_up > 0)
+        return (band_down == band_up);
+
+    return fabs(down - up) < 1.0e6;
+}
+
+/* Enable satellite mode only if the transponder needs two different bands;
+   for simplex channels switch it off so MAIN can be tuned freely. */
+static void icom_ensure_sat_mode(GtkRigCtrl * ctrl)
+{
+    gchar *buff;
+    gchar buffback[128];
+
+    if (ctrl->conf == NULL || !is_icom_serial(ctrl->conf))
+        return;
+
+    buff = g_strdup_printf("S %d Main\x0a", icom_is_simplex(ctrl) ? 0 : 1);
+    if (!send_rigctld_command(ctrl, ctrl->sock, buff, buffback,
+                              sizeof(buffback)))
+        sat_log_log(SAT_LOG_LEVEL_WARN,
+                    _("%s: Failed to set satellite mode"), __func__);
+    g_free(buff);
+}
+
 /*
  * Make sure the IC-9700 satellite VFOs carry the right bands.
  *
  * In satellite mode each VFO is fixed to one band: MAIN is the downlink
  * (RX) and SUB the uplink (TX). The bands are taken over when the satellite
- * mode is enabled, so they can end up the wrong way round. If MAIN is
- * closer to the uplink than to the downlink, exchange MAIN and SUB
- * (CI-V 07 B0).
+ * mode is enabled, so they can end up the wrong way round. If the current
+ * MAIN/SUB assignment is closer to the swapped (uplink on MAIN, downlink
+ * on SUB) than to the desired one, exchange MAIN and SUB (CI-V 07 B0).
+ *
+ * The desired frequencies are derived from the satellite frequency knobs
+ * (plus Doppler and minus converter LO), because the radio frequency knobs
+ * still hold the previous satellite's values until the first duplex cycle
+ * has run. This is why the check must not rely on RigFreqDown/RigFreqUp.
  */
 static void icom_ensure_sat_bands(GtkRigCtrl * ctrl)
 {
     radio_conf_t   *conf = ctrl->conf;
-    gdouble         down, up, main = 0.0;
+    gdouble         down, up, main = 0.0, sub = 0.0;
+    gdouble         err_normal, err_swapped;
 
     if (conf == NULL || conf->type != RIG_TYPE_DUPLEX || !is_icom_serial(conf))
         return;
 
-    down = gtk_freq_knob_get_value(GTK_FREQ_KNOB(ctrl->RigFreqDown));
-    up = gtk_freq_knob_get_value(GTK_FREQ_KNOB(ctrl->RigFreqUp));
+    /* simplex channels do not use satellite mode or a SUB band */
+    if (icom_is_simplex(ctrl))
+        return;
+
+    down = gtk_freq_knob_get_value(GTK_FREQ_KNOB(ctrl->SatFreqDown));
+    up = gtk_freq_knob_get_value(GTK_FREQ_KNOB(ctrl->SatFreqUp));
+
+    if (ctrl->tracking)
+    {
+        down += ctrl->dd;
+        up += ctrl->du;
+    }
+    down -= conf->lo;
+    up -= conf->loup;
 
     /* nothing to decide if the frequencies are unknown or on the same band */
     if (down <= 0.0 || up <= 0.0 || fabs(down - up) < 1.0e6)
@@ -1566,16 +1664,34 @@ static void icom_ensure_sat_bands(GtkRigCtrl * ctrl)
     if (!icom_get_freq(ctrl->sock, conf->civ_addr, &main))
         return;
 
-    if (fabs(main - up) < fabs(main - down))
+    icom_select_vfo(ctrl->sock, conf->civ_addr, 0xD1);  /* SUB */
+    if (!icom_get_freq(ctrl->sock, conf->civ_addr, &sub))
+        return;
+
+    sat_log_log(SAT_LOG_LEVEL_DEBUG,
+                _("%s: desired downlink %.0f Hz (MAIN), uplink %.0f Hz (SUB); "
+                  "radio MAIN %.0f Hz, SUB %.0f Hz"),
+                __func__, down, up, main, sub);
+
+    err_normal = fabs(main - down) + fabs(sub - up);
+    err_swapped = fabs(main - up) + fabs(sub - down);
+
+    if (err_swapped < err_normal)
     {
         sat_log_log(SAT_LOG_LEVEL_INFO,
                     _("%s: MAIN carries the uplink band, exchanging MAIN/SUB"),
                     __func__);
-        icom_exchange_main_sub(ctrl->sock, conf->civ_addr);
-
-        /* the exchange swaps the frequencies; invalidate the dial sync */
-        ctrl->lastrxf = 0.0;
-        ctrl->lasttxf = 0.0;
+        if (icom_exchange_main_sub(ctrl->sock, conf->civ_addr))
+        {
+            /* the exchange swaps the frequencies; invalidate the dial sync */
+            ctrl->lastrxf = 0.0;
+            ctrl->lasttxf = 0.0;
+        }
+        else
+        {
+            sat_log_log(SAT_LOG_LEVEL_WARN,
+                        _("%s: MAIN/SUB exchange failed"), __func__);
+        }
     }
 
     /* leave the radio on the RX (MAIN) band */
@@ -1588,8 +1704,8 @@ static void icom_ensure_sat_bands(GtkRigCtrl * ctrl)
  * from the transponder data (uplink is the opposite sideband for inverting
  * transponders). The filter width is always set to FIL1.
  *
- * This is called once when the user engages the controller, not in every
- * cycle.
+ * This is called when the user engages the controller and when the
+ * transponder changes, not in every cycle.
  */
 static void apply_icom_modes(GtkRigCtrl * ctrl)
 {
@@ -1641,8 +1757,12 @@ static void apply_icom_modes(GtkRigCtrl * ctrl)
     case RIG_TYPE_DUPLEX:
         icom_select_rx_vfo(conf, ctrl->sock);
         icom_set_mode(ctrl->sock, conf->civ_addr, downmode, ICOM_FILTER_FIL1);
-        icom_select_tx_vfo(conf, ctrl->sock);
-        icom_set_mode(ctrl->sock, conf->civ_addr, upmode, ICOM_FILTER_FIL1);
+        if (!icom_is_simplex(ctrl))
+        {
+            icom_select_tx_vfo(conf, ctrl->sock);
+            icom_set_mode(ctrl->sock, conf->civ_addr, upmode,
+                          ICOM_FILTER_FIL1);
+        }
         break;
 
     default:
@@ -2580,6 +2700,12 @@ static void exec_duplex_tx_cycle(GtkRigCtrl *ctrl)
 static void exec_duplex_cycle(GtkRigCtrl *ctrl)
 {
     exec_rx_cycle(ctrl);
+
+    /* Simplex channels (e.g. ISS APRS on 145.825 MHz) have no separate
+       uplink: only the MAIN VFO is controlled, satellite mode is off. */
+    if (is_icom_serial(ctrl->conf) && icom_is_simplex(ctrl))
+        return;
+
     exec_duplex_tx_cycle(ctrl);
 
     /* Leave the radio on the downlink (RX) VFO. Especially for SSB
@@ -3505,9 +3631,13 @@ static void rigctrl_open(GtkRigCtrl *data)
 
         case RIG_TYPE_DUPLEX:
             /* set rig into SAT mode (hamlib needs it even if rig already in
-             * SAT) */
-            setup_split(ctrl);
+             * SAT); with direct ICOM control, simplex channels keep SAT off */
+            if (is_icom_serial(ctrl->conf))
+                icom_ensure_sat_mode(ctrl);
+            else
+                setup_split(ctrl);
             icom_ensure_sat_bands(ctrl);
+            ctrl->sat_bands_check = FALSE;
             apply_icom_modes(ctrl);
             exec_duplex_cycle(ctrl);
             break;
@@ -3577,6 +3707,20 @@ gpointer rigctl_run(gpointer data)
         {
             if (!t_ctrl->sock)
                 rigctrl_open(t_ctrl);
+
+            /* satellite or transponder changed while engaged: update SAT
+               mode, modes and MAIN/SUB bands before tuning */
+            if (t_ctrl->sat_bands_check)
+            {
+                t_ctrl->sat_bands_check = FALSE;
+                if (is_icom_serial(t_ctrl->conf) &&
+                    t_ctrl->conf->type == RIG_TYPE_DUPLEX)
+                {
+                    icom_ensure_sat_mode(t_ctrl);
+                    icom_ensure_sat_bands(t_ctrl);
+                    apply_icom_modes(t_ctrl);
+                }
+            }
 
             if (!t_ctrl->timerid)
                 start_timer(t_ctrl);

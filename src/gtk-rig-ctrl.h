@@ -70,7 +70,9 @@ struct _gtk_rig_ctrl {
     gboolean tracking; /* Flag set when we are tracking a target. */
     GMutex busy;       /* Flag set when control algorithm is busy. */
     gboolean engaged;  /* Flag indicating that rig device is engaged. */
-    gint errcnt;       /* Error counter. */
+    gboolean
+        sat_bands_check; /* Check/swap IC-9700 MAIN/SUB bands before next cycle */
+    gint errcnt;         /* Error counter. */
 
     gboolean lastrxptt; /* PTT state of last rx cycle. */
     gboolean lasttxptt; /* PTT state of last tx cycle. */
